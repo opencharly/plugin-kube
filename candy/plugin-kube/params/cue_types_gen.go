@@ -2,8 +2,6 @@
 
 package params
 
-// #KubeInput is the `kube` verb's plugin_input: the method name plus its
-// method-exclusive modifiers.
 type KubeInput struct {
 	// method — the kube method name (the former core #KubeMethod enum plus the
 	// internal k3s-post-provision the host synthesizes; the verb's PRIMARY input
@@ -54,11 +52,10 @@ type KubeInput struct {
 	// artifact_key / deploy_name / vm_entity — the k3s-post-provision payload (S3, FINAL/K5 unit
 	// 6; re-split by task #18): artifact_key is now the per-deploy DOMAIN-scoped identity (the
 	// artifact cache dir + kubeconfig context — collision-free per bed, since several beds may
-	// share one kind:vm entity); deploy_name is the real per-deploy identity the guest-forward
-	// port-forward LEDGER lookup keys off (the same value domain-scopes artifact_key); vm_entity
+	// share one kind:vm entity); deploy_name is the real per-deploy identity whose authored node
+	// provides the guest endpoints and whose state carries their realized publications (the same value domain-scopes artifact_key); vm_entity
 	// is the SHARED kind:vm entity name (e.g. several beds' common `from: k3s-vm`), a DIFFERENT
-	// identity space needed only to resolve the entity's DECLARED network.port_forwards
-	// template. See this plugin's own k3s_post.go (deployVMForwards) — the former
+	// identity space that lets the deploy's authored node resolve through its `from:` ref. See this plugin's own k3s_post.go (deployVMForwards) — the former
 	// charly/k8s_plugin.go core seam is deleted.
 	ArtifactKey string `yaml:"artifact_key,omitempty" json:"artifact_key,omitempty"`
 

@@ -92,7 +92,7 @@ func (provider) Invoke(ctx context.Context, req *pb.InvokeRequest) (*pb.InvokeRe
 	// rewrite, and the kubeconfig merge. Dispatched WITH a reverse-channel broker (the
 	// caller — candy/plugin-fleet's k3sPostProvision — uses exec.InvokeProvider, mirroring the
 	// deploy:kubernetes preresolve leg) because the guest-forward rewrite self-loads the project
-	// (loaderkit.ResolveMergedTreeViaExecutor / ResolveVmEntityViaExecutor, K-wave W3a A3-phase-2)
+	// (loaderkit.LoadUnifiedViaExecutor for the deploy's authored node, K-wave W3a A3-phase-2)
 	// and needs the reverse channel for that.
 	if method == "k3s-post-provision" {
 		exec, err := sdk.ExecutorForInvoke(ctx, req.GetExecutorBrokerId())
