@@ -313,12 +313,7 @@ func renderKindClusterConfig(kc *kindclusterSpec, defaultImage string) kindClust
 			cn.Image = n.Image
 		}
 		for _, pm := range n.ExtraPortMappings {
-			cn.ExtraPortMappings = append(cn.ExtraPortMappings, kindPortMapping{
-				ContainerPort: pm.ContainerPort,
-				HostPort:      pm.HostPort,
-				ListenAddress: pm.ListenAddress,
-				Protocol:      pm.Protocol,
-			})
+			cn.ExtraPortMappings = append(cn.ExtraPortMappings, kindPortMapping(pm))
 		}
 		cfg.Nodes = append(cfg.Nodes, cn)
 	}
