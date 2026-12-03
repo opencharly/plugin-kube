@@ -3,6 +3,7 @@ package kube
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,6 +15,7 @@ import (
 	"github.com/opencharly/sdk/loaderkit"
 	"github.com/opencharly/sdk/vmshared"
 	"github.com/opencharly/spec/spec"
+	"k8s.io/client-go/tools/clientcmd"
 )
 
 // k3s_post.go — the k3s POST-PROVISION finalization (S3, FINAL/K5 unit 6, Cutover-B
@@ -89,9 +91,11 @@ func k3sPostProvision(ctx context.Context, exec *sdk.Executor, p k3sPostProvisio
 }
 
 // rewriteK3sServerToForward rewrites the retrieved kubeconfig's server URL, mapping the
-// guest-local k3s API port to the host port the deployment publishes it on. No-op when the
-// deploy publishes no matching guest port — a bare-metal / already-host-reachable k3s needs no
-// rewrite.
+// guest-local k3s API port to the host port the deployment publishes it on. A non-VM deploy
+// (vmEntity == "") is a no-op: its kubeconfig's server is already host-reachable. A VM deploy
+// whose kubeconfig server port is not among its published guest ports is REFUSED, rather than
+// merging a guest-local server. A server port published on the same host port is accepted
+// unchanged.
 func rewriteK3sServerToForward(ctx context.Context, exec *sdk.Executor, retrievedPath, vmEntity, deployName string) error {
 	published, err := deployVMForwards(ctx, exec, vmEntity, deployName)
 	if err != nil {
@@ -109,18 +113,25 @@ func rewriteK3sServerToForward(ctx context.Context, exec *sdk.Executor, retrieve
 	if err != nil {
 		return err
 	}
-	out := deploykit.RewriteServerPorts(string(data), guestToHost)
-	if out == string(data) {
-		// A VM deploy whose kubeconfig server port no publication covers (no `provide: endpoint` for
-		// it, or a name that does not join a realized publication) would merge the guest-local
-		// server unchanged — the silent fallback this function exists to prevent. Refuse it.
+	servers, err := kubeconfigServerPorts(data)
+	if err != nil {
+		return err
+	}
+	for _, port := range servers {
+		if _, ok := guestToHost[port]; ok {
+			continue
+		}
+		// A VM deploy whose kubeconfig server port no publication covers (no `provide: endpoint`
+		// for it, or a name that does not join a realized publication) would merge the
+		// guest-local server — the silent fallback this function exists to prevent. Refuse it.
 		guests := make([]string, 0, len(guestToHost))
 		for g := range guestToHost {
 			guests = append(guests, g)
 		}
 		sort.Strings(guests)
-		return fmt.Errorf("vm deploy %q publishes no host port for its kubeconfig's server (published guest ports: %v); provide the API endpoint (e.g. k8s-api on 6443) so it is published, rather than merge a guest-local kubeconfig", deployName, guests)
+		return fmt.Errorf("vm deploy %q publishes no host port for its kubeconfig's server port %s (published guest ports: %v); provide the API endpoint (e.g. k8s-api on 6443) so it is published, rather than merge a guest-local kubeconfig", deployName, port, guests)
 	}
+	out := deploykit.RewriteServerPorts(string(data), guestToHost)
 	return os.WriteFile(retrievedPath, []byte(out), 0o600)
 }
 
@@ -198,4 +209,27 @@ var hostDeployPublication = func(ctx context.Context, exec *sdk.Executor, key st
 	}
 	entry, _ := dc.LookupKey(key)
 	return entry.Publication, nil
+}
+
+// kubeconfigServerPorts returns the port of every cluster server a kubeconfig names, read with
+// client-go's own loader — the one kubeconfig reader this plugin uses (merge.go). A server that
+// names no port, or a kubeconfig with no cluster, is an error: the guard above cannot judge it.
+func kubeconfigServerPorts(data []byte) ([]string, error) {
+	cfg, err := clientcmd.Load(data)
+	if err != nil {
+		return nil, fmt.Errorf("parsing the retrieved kubeconfig: %w", err)
+	}
+	ports := make([]string, 0, len(cfg.Clusters))
+	for name, c := range cfg.Clusters {
+		u, err := url.Parse(c.Server)
+		if err != nil || u.Port() == "" {
+			return nil, fmt.Errorf("the retrieved kubeconfig's cluster %q server %q names no port", name, c.Server)
+		}
+		ports = append(ports, u.Port())
+	}
+	if len(ports) == 0 {
+		return nil, fmt.Errorf("the retrieved kubeconfig names no cluster server")
+	}
+	sort.Strings(ports)
+	return ports, nil
 }

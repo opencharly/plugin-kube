@@ -206,3 +206,44 @@ func TestRewriteK3sServer_PublishedServerPort_Rewrites(t *testing.T) {
 		t.Fatalf("kubeconfig not rewritten to the published port:\n%s", b)
 	}
 }
+
+// TestRewriteK3sServer_PublishedSamePort_Accepted: a publication whose host port equals the
+// guest port (6443 → 6443) leaves the kubeconfig's server correct as written. The guard must
+// test the server port's membership in the published ports, not infer "unpublished" from an
+// unchanged rewrite.
+func TestRewriteK3sServer_PublishedSamePort_Accepted(t *testing.T) {
+	stubAuthoredProvide(t, k8sAPIProvide(t), nil)
+	stubPublication(t, map[string]spec.PublicationRecord{
+		"k8s-api": {Address: "127.0.0.1", Port: 6443, Mode: "derived"},
+		"ssh":     {Address: "127.0.0.1", Port: 41022, Mode: "derived"},
+	})
+	exec := sdk.NewInProcExecutor(&fakeExecutorServiceClient{projectDir: "/proj"})
+	kc := t.TempDir() + "/kubeconfig.yaml"
+	orig := "apiVersion: v1\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n  name: default\n"
+	if err := os.WriteFile(kc, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rewriteK3sServerToForward(context.Background(), exec, kc, "k3s-vm", "rca-deploy4"); err != nil {
+		t.Fatalf("rewriteK3sServerToForward = %v, want the same-port publication accepted", err)
+	}
+	if b, _ := os.ReadFile(kc); !strings.Contains(string(b), "server: https://127.0.0.1:6443") {
+		t.Fatalf("kubeconfig server changed for a same-port publication:\n%s", b)
+	}
+}
+
+// TestRewriteK3sServer_PortlessServer_Refused: a server URL that names no port cannot be judged
+// against the published ports, so it is refused rather than merged unchecked.
+func TestRewriteK3sServer_PortlessServer_Refused(t *testing.T) {
+	stubAuthoredProvide(t, k8sAPIProvide(t), nil)
+	stubPublication(t, map[string]spec.PublicationRecord{
+		"k8s-api": {Address: "127.0.0.1", Port: 34325, Mode: "derived"},
+	})
+	exec := sdk.NewInProcExecutor(&fakeExecutorServiceClient{projectDir: "/proj"})
+	kc := t.TempDir() + "/kubeconfig.yaml"
+	if err := os.WriteFile(kc, []byte("apiVersion: v1\nclusters:\n- cluster:\n    server: https://k3s.internal\n  name: default\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rewriteK3sServerToForward(context.Background(), exec, kc, "k3s-vm", "rca-deploy4"); err == nil {
+		t.Fatal("rewriteK3sServerToForward accepted a kubeconfig server with no port, want a refusal")
+	}
+}
