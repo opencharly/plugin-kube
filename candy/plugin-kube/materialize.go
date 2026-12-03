@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/opencharly/sdk"
+	"github.com/opencharly/sdk/deploykit"
 	pb "github.com/opencharly/spec/proto"
 	"github.com/opencharly/spec/spec"
 	"gopkg.in/yaml.v3"
@@ -100,7 +101,7 @@ func materializeKustomize(ctx context.Context, exec *sdk.Executor, req spec.Kube
 		ImageRef:       req.ImageRef,
 		Deploy:         node,
 		ClusterRaw:     req.ClusterJSON,
-		Ports:          caps.Port,
+		Ports:          deploykit.ExposePorts(caps.Endpoint), // the box's endpoints, guest side (D-CAP-8)
 		UID:            caps.UID,
 		GID:            caps.GID,
 		OutputDir:      outputDir,

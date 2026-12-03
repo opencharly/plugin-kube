@@ -220,16 +220,14 @@ charly's core binary.
   - `k3s_post.go` — the WHOLE k3s post-provision finalization (S3, FINAL/K5
     unit 6, relocated wholesale from the former `charly/k3s_post.go`, itself
     now DELETED — see below): `k3sPostProvision` checks the retrieved-kubeconfig
-    path, rewrites its GUEST-local server URL to the HOST-forwarded port
-    (`deployVMForwards` resolves the deploy tree node + the `kind:vm` entity's
-    declared `port_forwards` by self-loading the project PLUGIN-SIDE — K-wave
-    W3a A3-phase-2, `sdk/loaderkit.ResolveMergedTreeViaExecutor` /
-    `ResolveVmEntityViaExecutor` — no HostBuild round trip remains for this
-    leg, then reads the PERSISTED port-forward allocation ledger via the
-    PLUGIN-SIDE `hostConfigResolveVmState` → `sdk/loaderkit.ResolveVmStateViaExecutor`
-    read (the config-resolve HostBuild seam is DELETED, K-wave 2 cone R2 bank D —
-    the SAME read `candy/plugin-vm`'s own `hostConfigResolve` + `candy/plugin-deploy-vm`'s
-    `resolvePriorVmState` use, R2 — a FIX-ROUND regression fix: a direct
+    path, rewrites its GUEST-local server URL to the HOST port the deployment
+    publishes it on (DESIGN D-PUB-1). `deployVMForwards` joins the endpoints the
+    deploy's AUTHORED node provides (`provide: {endpoint: {k8s-api: {port: 6443}}}`,
+    read by self-loading the project PLUGIN-SIDE) with the deploy's realized
+    `publication` records (read PLUGIN-SIDE from the per-host state via
+    `sdk/loaderkit.LoadHostDeployConfigViaExecutor`) through the one
+    `deploykit.PublishedGuestPorts`; a deploy with no realized publication refuses
+    rather than merge a guest-local kubeconfig (a FIX-ROUND regression fix: a direct
     `deploykit.LoadDeployConfigForRead` call from this out-of-process plugin
     silently found nothing every time, since `deploykit.DeployStateHost` is
     wired only by charly-core's own `init()`), then calls `mergeKubeconfig`

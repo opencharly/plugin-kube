@@ -3,15 +3,19 @@ package kube
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
+	"sort"
+	"strconv"
 
 	"github.com/opencharly/sdk"
 	"github.com/opencharly/sdk/deploykit"
 	"github.com/opencharly/sdk/kit"
 	"github.com/opencharly/sdk/loaderkit"
 	"github.com/opencharly/sdk/vmshared"
+	"github.com/opencharly/spec/spec"
+	"k8s.io/client-go/tools/clientcmd"
 )
 
 // k3s_post.go — the k3s POST-PROVISION finalization (S3, FINAL/K5 unit 6, Cutover-B
@@ -23,16 +27,12 @@ import (
 //
 // Two things happen here that the generic artifact-retrieve pipeline cannot:
 //  1. rewrite the retrieved kubeconfig's GUEST-local server URL (127.0.0.1:6443) to
-//     the HOST-forwarded port (the VM's network.port_forwards), so `kubectl`/`kube:`
-//     checks reach the API from the host — the port-forward allocation is
-//     LoadUnified-coupled (the deploy's persisted VmState + the kind:vm entity's
-//     declared forwards). The kind:vm entity spec self-loads PLUGIN-SIDE (K-wave
-//     W3a A3-phase-2: loaderkit.ResolveVmEntityViaExecutor, the former
-//     "deploy-entity-resolve" HostBuild seam is DELETED); the persisted VmState
-//     read is PLUGIN-SIDE too (hostConfigResolveVmState → loaderkit.ResolveVmStateViaExecutor,
-//     the config-resolve seam is DELETED, K-wave 2 cone R2 bank D) — see
-//     deployVMForwards' own doc comment for why that read specifically CANNOT go
-//     through a direct deploykit.LoadDeployConfigForRead call from this
+//     the HOST port the deployment publishes that guest port on (DESIGN D-PUB-1), so
+//     `kubectl`/`kube:` checks reach the API from the host. The published ports are
+//     the deploy's realized `publication` records (per-host state) joined with the
+//     endpoints its AUTHORED node provides (deploykit.PublishedGuestPorts). Both reads
+//     are PLUGIN-SIDE — see deployVMForwards' own doc comment for why the state read
+//     CANNOT go through a direct deploykit.LoadDeployConfigForRead call from this
 //     out-of-process plugin (an R10 bed regression this file once had).
 //  2. merge the (rewritten) kubeconfig into ~/.kube/config under a context named
 //     after the deploy — the clientcmd merge (mergeKubeconfig, merge.go) called
@@ -90,125 +90,146 @@ func k3sPostProvision(ctx context.Context, exec *sdk.Executor, p k3sPostProvisio
 	return fmt.Sprintf("k3s cluster %q registered — kubectl --context=%s get nodes (%s)", p.ArtifactKey, contextName, msg), nil
 }
 
-// rewriteK3sServerToForward rewrites the retrieved kubeconfig's server URL, mapping
-// the guest-local k3s API port to the host-forwarded port declared on the deploy's
-// VM (network.port_forwards "<host>:<guest>"). No-op when the deploy has no
-// matching VM forward — a bare-metal / already-host-reachable k3s needs no rewrite.
+// rewriteK3sServerToForward rewrites the retrieved kubeconfig's server URL, mapping the
+// guest-local k3s API port to the host port the deployment publishes it on. A non-VM deploy
+// (vmEntity == "") is a no-op: its kubeconfig's server is already host-reachable. A VM deploy
+// whose kubeconfig server port is not among its published guest ports is REFUSED, rather than
+// merging a guest-local server. A server port published on the same host port is accepted
+// unchanged.
 func rewriteK3sServerToForward(ctx context.Context, exec *sdk.Executor, retrievedPath, vmEntity, deployName string) error {
-	forwards, err := deployVMForwards(ctx, exec, vmEntity, deployName)
+	published, err := deployVMForwards(ctx, exec, vmEntity, deployName)
 	if err != nil {
 		return err
 	}
-	if len(forwards) == 0 {
+	if vmEntity == "" {
+		// pod/local (non-VM) k3s-server deploys: the kubeconfig's server is already host-reachable.
 		return nil
 	}
-	guestToHost := map[string]string{}
-	for _, pf := range forwards {
-		if host, guest, ok := strings.Cut(pf, ":"); ok {
-			guestToHost[strings.TrimSpace(guest)] = strings.TrimSpace(host)
-		}
+	guestToHost := make(map[string]string, len(published))
+	for guest, host := range published {
+		guestToHost[guest] = strconv.Itoa(host)
 	}
 	data, err := os.ReadFile(retrievedPath)
 	if err != nil {
 		return err
 	}
-	out := deploykit.RewriteServerPorts(string(data), guestToHost)
-	if out == string(data) {
-		return nil
+	servers, err := kubeconfigServerPorts(data)
+	if err != nil {
+		return err
 	}
+	for _, port := range servers {
+		if _, ok := guestToHost[port]; ok {
+			continue
+		}
+		// A VM deploy whose kubeconfig server port no publication covers (no `provide: endpoint`
+		// for it, or a name that does not join a realized publication) would merge the
+		// guest-local server — the silent fallback this function exists to prevent. Refuse it.
+		guests := make([]string, 0, len(guestToHost))
+		for g := range guestToHost {
+			guests = append(guests, g)
+		}
+		sort.Strings(guests)
+		return fmt.Errorf("vm deploy %q publishes no host port for its kubeconfig's server port %s (published guest ports: %v); provide the API endpoint (e.g. k8s-api on 6443) so it is published, rather than merge a guest-local kubeconfig", deployName, port, guests)
+	}
+	out := deploykit.RewriteServerPorts(string(data), guestToHost)
 	return os.WriteFile(retrievedPath, []byte(out), 0o600)
 }
 
-// deployVMForwards resolves the RESOLVED "<host>:<guest>" forwards for the VM a
-// deploy runs on. The two identities are DISTINCT and must not be conflated (the
-// #65 bug, preserved from the core original; re-separated onto the wire by task
-// #18 once artifact_key stopped being entity-shaped):
-//   - vmEntity (the SHARED kind:vm entity name, e.g. "k3s-vm") resolves the VM
-//     SPEC — several beds may reach one entity via their own `from:` ref.
-//   - deployName (the real per-DEPLOY / domain identity, e.g.
-//     "check-k8s-deploy-cluster") keys the VmState port-forward LEDGER:
-//     "vm:"+VmDomainIdentity(deployName) is the EXACT key the orchestrator
-//     persisted under.
+// deployVMForwards returns the guest ports a VM deploy publishes, each with its realized host
+// port (guest → host). The two identities are DISTINCT and must not be conflated (the #65 bug,
+// preserved from the core original; re-separated onto the wire by task #18):
+//   - deployName (the per-DEPLOY identity, e.g. "check-k8s-deploy-cluster") names the AUTHORED
+//     deploy node whose `provide: endpoint` declares the guest ports (k3s's `k8s-api` on 6443),
+//     and — as VmDomainIdentity(deployName) — keys the per-host STATE entry carrying the
+//     realized `publication` records;
+//   - vmEntity (the SHARED kind:vm entity, e.g. "k3s-vm") lets the authored lookup resolve a
+//     deploy reached through its `from:` ref.
 //
-// The kind:vm entity self-loads the project PLUGIN-SIDE (K-wave W3a A3-phase-2:
-// loaderkit.ResolveVmEntityViaExecutor) — the former "deploy-entity-resolve" HostBuild seam this
-// round-tripped through is DELETED, unblocked by W1's LoadUnifiedViaExecutor. The persisted VmState
-// port-forward LEDGER read routes through the SIBLING "config-resolve" HostBuild
-// seam (candy/plugin-vm's own hostConfigResolve calls the identical seam for its
-// OWN VmState reuse) — NEVER a direct deploykit.LoadDeployConfigForRead call: that
-// helper's LoadDeployConfig degrades to an EMPTY config whenever
-// deploykit.DeployStateHost is nil, which it ALWAYS is inside this plugin's own
-// out-of-process (candy/plugin-kube is served over go-plugin gRPC, never
-// compiled-in) — DeployStateHost is wired ONLY by charly-core's own init(), so a
-// direct call here silently found nothing (a `LookupKey` miss, ok=false) every
-// single time regardless of what was actually persisted on disk, exactly the
-// silent-out-of-process-degradation class of bug the deploy-state WRITE path
-// guards against (plugin-side via a loader-backed reader since #55 K4) for the
-// WRITE half — this closes the matching gap on the READ half. R10 bed regression: check-k8s-deploy's
-// bring-up-members failed with "auto port_forward \"auto:6443\" has no persisted
-// host-port allocation" even though `charly vm create`'s own persist (verified via
-// a live isolated CHARLY_DEPLOY_CONFIG repro, RDD) landed correctly and stayed
-// stable on disk throughout the run — the read, not the write, was broken.
-func deployVMForwards(ctx context.Context, exec *sdk.Executor, vmEntity, deployName string) ([]string, error) {
+// Both reads are PLUGIN-SIDE (the project self-load via loaderkit.LoadUnifiedViaExecutor, the
+// state via loaderkit.LoadHostDeployConfigViaExecutor) — NEVER a direct
+// deploykit.LoadDeployConfigForRead call: that helper degrades to an EMPTY config whenever
+// deploykit.DeployStateHost is nil, which it ALWAYS is inside this out-of-process plugin, so a
+// direct call silently found nothing every time (an R10 bed regression this file once had:
+// check-k8s-deploy's kubeconfig kept the guest-local :6443). A deploy that names a vm entity
+// but whose project or state cannot be read is LOUD, never a silent guest-local kubeconfig.
+func deployVMForwards(ctx context.Context, exec *sdk.Executor, vmEntity, deployName string) (map[string]int, error) {
 	if vmEntity == "" {
-		// pod/local (non-VM) k3s-server deploys, or an old caller that never resolved an entity —
-		// no VM spec to consult, so no forwards.
+		// pod/local (non-VM) k3s-server deploys — no VM publications to consult.
 		return nil, nil
 	}
-	// Resolve the project dir via the "deploy-plugins-connect" seam (os.Getwd() host-side, the
-	// SAME dir the host loader used) — needed below for the kind:vm entity self-load. A VM
-	// deploy that carries port_forwards MUST resolve its entity, so this is LOUD: silently
-	// degrading to "" (as it once did) made rewriteK3sServerToForward no-op and merged a
-	// kubeconfig still pointing at the guest-local 127.0.0.1:6443 — a dead context with no
-	// error, exactly the silent-degradation class the deploy-state READ path already guards.
 	dir, derr := hostProjectDir(ctx, exec, deployName)
 	if derr != nil {
-		return nil, fmt.Errorf("resolving the project dir for %q (needed to resolve vm entity %q): %w", deployName, vmEntity, derr)
+		return nil, fmt.Errorf("resolving the project dir for %q (needed to read its vm deploy %q): %w", deployName, vmEntity, derr)
 	}
-	// K-wave W3a A3-phase-2: self-load the kind:vm entity plugin-side instead of the deleted
-	// "deploy-entity-resolve" host seam — unblocked now that LoadUnifiedViaExecutor (W1) lets a
-	// plugin load the project itself. Reaching here means vmEntity != "" (an early return
-	// handles the non-VM case), so a nil/err result is a REAL failure, not a best-effort miss.
-	vmPtr, verr := resolveVmEntityForForwards(ctx, exec, dir, vmEntity)
-	if verr != nil {
-		return nil, fmt.Errorf("resolving vm entity %q for deploy %q: %w", vmEntity, deployName, verr)
-	}
-	if vmPtr == nil {
-		return nil, fmt.Errorf("vm entity %q not resolved for deploy %q (project dir %q) — a vm deploy with port_forwards must resolve its entity to rewrite the k3s kubeconfig; refusing to merge a guest-local kubeconfig", vmEntity, deployName, dir)
-	}
-	vm := *vmPtr
-	if vm.Network == nil {
-		return nil, nil
+	provide, perr := authoredDeployProvide(ctx, exec, dir, deployName, vmEntity)
+	if perr != nil {
+		return nil, fmt.Errorf("reading the authored deploy %q (vm %q): %w", deployName, vmEntity, perr)
 	}
 	domainID := vmshared.VmDomainIdentity(deployName)
-	key := "vm:" + domainID
-	var alloc map[string]int
-	if vmState, err := hostConfigResolveVmState(ctx, exec, domainID); err != nil {
-		return nil, fmt.Errorf("resolving persisted port-forward allocation for %q: %w", key, err)
-	} else if vmState != nil {
-		alloc = vmState.PortForwards
-	}
-	resolved, rerr := deploykit.ResolveDeployForwards(vm.Network.PortForwards, alloc)
+	records, rerr := hostDeployPublication(ctx, exec, domainID)
 	if rerr != nil {
-		return nil, fmt.Errorf("deploy %q (vm_state key %q): %w", deployName, key, rerr)
+		return nil, fmt.Errorf("reading the realized publications of %q: %w", domainID, rerr)
 	}
-	return resolved, nil
+	if len(records) == 0 {
+		// A realized vm deploy always publishes at least its ssh, so an empty record means the
+		// deploy was never realized (or its state is unreadable) — refuse rather than merge a
+		// guest-local kubeconfig.
+		return nil, fmt.Errorf("vm deploy %q has no realized publications in its state (deploy it first)", domainID)
+	}
+	return deploykit.PublishedGuestPorts(records, provide), nil
 }
 
-// resolveVmEntityForForwards is a package var (test seam) wrapping deployVMForwards' kind:vm
-// plugin-side self-load call. A single HostBuild-kind stub cannot canned-reply a multi-leg loader
-// path (loaderkit.LoadUnifiedViaExecutor dispatches loader-threaded/-bootstrap/-walk/-materialize,
-// then InvokeProvider(kind,"local") — sdk/loaderkit/load_via_executor.go), mirroring
-// candy/plugin-deploy-pod's loadProjectVolume/saveDeploy stub pattern (R3) —
-// k3s_post_forwards_test.go stubs this directly instead of faking the full loader chain.
-var resolveVmEntityForForwards = loaderkit.ResolveVmEntityViaExecutor
+// authoredDeployProvide returns the `provide:` the deploy's AUTHORED node declares — the
+// endpoints its publications name. A package var (test seam) so the forwards tests stub the
+// project self-load instead of faking the multi-leg loader chain.
+var authoredDeployProvide = func(ctx context.Context, exec *sdk.Executor, dir, deployName, vmEntity string) (*spec.Provide, error) {
+	uf, ok, err := loaderkit.LoadUnifiedViaExecutor(ctx, exec, dir)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || uf == nil {
+		return nil, fmt.Errorf("no project at %q", dir)
+	}
+	node, found, ferr := deploykit.FindVmDeployNode(uf.Deploy, deployName, vmEntity)
+	if ferr != nil {
+		return nil, ferr
+	}
+	if !found {
+		return nil, fmt.Errorf("deploy %q is not in the project at %q", deployName, dir)
+	}
+	return node.Provide, nil
+}
 
-// hostConfigResolveVmState fetches the persisted VmDeployState for the given "vm:<domainID>"
-// ledger key PLUGIN-SIDE via loaderkit.ResolveVmStateViaExecutor (K-wave 2 cone R2 bank D — the
-// "config-resolve" HostBuild seam is DELETED; the shared loaderkit reader is the ONE home
-// candy/plugin-vm's hostConfigResolve + candy/plugin-deploy-vm's resolvePriorVmState also use,
-// R3 — never a direct deploykit.LoadDeployConfigForRead from an out-of-process plugin, which
-// cannot see the core-only deploykit.DeployStateHost wiring). A package var (test seam, same
-// pattern as resolveVmEntityForForwards) so the forwards tests stub the read directly instead of
-// faking the multi-leg loader path.
-var hostConfigResolveVmState = loaderkit.ResolveVmStateViaExecutor
+// hostDeployPublication returns the realized `publication` records of the per-host deploy entry
+// keyed by the deploy identity. A package var (test seam).
+var hostDeployPublication = func(ctx context.Context, exec *sdk.Executor, key string) (map[string]spec.PublicationRecord, error) {
+	dc, err := loaderkit.LoadHostDeployConfigViaExecutor(ctx, exec)
+	if err != nil {
+		return nil, err
+	}
+	entry, _ := dc.LookupKey(key)
+	return entry.Publication, nil
+}
+
+// kubeconfigServerPorts returns the port of every cluster server a kubeconfig names, read with
+// client-go's own loader — the one kubeconfig reader this plugin uses (merge.go). A server that
+// names no port, or a kubeconfig with no cluster, is an error: the guard above cannot judge it.
+func kubeconfigServerPorts(data []byte) ([]string, error) {
+	cfg, err := clientcmd.Load(data)
+	if err != nil {
+		return nil, fmt.Errorf("parsing the retrieved kubeconfig: %w", err)
+	}
+	ports := make([]string, 0, len(cfg.Clusters))
+	for name, c := range cfg.Clusters {
+		u, err := url.Parse(c.Server)
+		if err != nil || u.Port() == "" {
+			return nil, fmt.Errorf("the retrieved kubeconfig's cluster %q server %q names no port", name, c.Server)
+		}
+		ports = append(ports, u.Port())
+	}
+	if len(ports) == 0 {
+		return nil, fmt.Errorf("the retrieved kubeconfig names no cluster server")
+	}
+	sort.Strings(ports)
+	return ports, nil
+}
