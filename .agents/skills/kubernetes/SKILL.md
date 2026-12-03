@@ -29,11 +29,11 @@ A **local-cluster sibling** reuses this same Kustomize + `kubectl` machinery: `k
 
 | Concern | Schema slot | OCI label home |
 |---|---|---|
-| **Build** — what goes INTO the image | `box.build:` (or legacy `BoxConfig`) | no (consumed at build) |
+| **Build** — what goes INTO the image | `box.build:` | no (consumed at build) |
 | **Capabilities** — box runtime contract | `box.capabilities:` (or layer rollups) | **yes** — every field under `ai.opencharly.*` |
 | **Deployment** — how to run the image | a name-first deploy node (substrate kind at the edge — here `kubernetes:`) in `charly.yml` + `~/.config/charly/charly.yml` overlay | no |
 
-The completeness invariant: every exported field on `spec.BoxMetadata` (there is no more `Capabilities` alias — see `/charly-internals:capabilities`) has a `CapabilityLabelMap` entry. A compile-time test enforces this — a new capability field without a label mapping fails the build. See `sdk/deploykit/capabilities.go`.
+The completeness invariant: every exported field on `spec.BoxMetadata` (the one capabilities type — see `/charly-internals:capabilities`) has a `CapabilityLabelMap` entry. A compile-time test enforces this — a new capability field without a label mapping fails the build. See `sdk/deploykit/capabilities.go`.
 
 ## Deployment schema — target-agnostic fields
 
@@ -90,7 +90,7 @@ Explicit override: `deploy.workload: Deployment` (rare — prefer `kind:`).
 
 ## Cluster template (`kind: kubernetes`)
 
-One `kind: kubernetes` entity per cluster, declared name-first in `charly.yml`; `charly migrate` synthesizes one from a `clusters/<name>.yaml` file. It is the **only** place cluster-specific Kubernetes knobs live; a deploy reaches it by name through its `from:` cross-ref. Its policy is DESIGN's `#KubernetesFields` (the `kindcluster:` body writes the same policy): `kubeconfig_context:`, `kubeconfig:`, `admission_policy:` (a list), `storage:`, `ingress:`, `kubevirt:`, `label:`, `annotation:`, and the cluster's `default:` — a `#NodeDefault` whose `placement` its workloads take where they name none.
+One `kind: kubernetes` entity per cluster, declared name-first in `charly.yml`; `charly migrate` synthesizes one from a `clusters/<name>.yaml` file. It is the **only** place cluster-specific Kubernetes knobs live; a deploy reaches it by name through its `from:` cross-ref. Its policy is DESIGN's `#KubernetesFields`: `kubeconfig_context:`, `kubeconfig:`, `admission_policy:` (a list), `storage:`, `ingress:`, `kubevirt:`, `label:`, `annotation:`, and the cluster's `default:` — a `#NodeDefault` whose `placement` its workloads take where they name none. A `kindcluster:` body writes `kubeconfig_context:` and the shared `#ClusterPolicy` subset — `default:`, `admission_policy:`, `storage:`, `ingress:`, `label:`, `annotation:` — and no `kubeconfig:` or `kubevirt:`: `#Kindcluster` is closed, so it rejects either key.
 
 ```yaml
 production:                          # a kind: kubernetes cluster template (name-first)
@@ -147,7 +147,7 @@ deploy generation instead of reaching the cluster. Owned by `/charly-internals:e
 
 ## Source-less deploy — `charly deploy from-box`
 
-Proves the self-contained image invariant: a deploy pipeline with **no access to `charly.yml`** can still produce a correct Kustomize tree.
+Proves the self-contained image invariant: a deploy pipeline with **no access to `charly.yml`** can produce a correct Kustomize tree.
 
 ```bash
 # On a machine that doesn't have the source repo:
