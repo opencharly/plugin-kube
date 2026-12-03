@@ -1,5 +1,7 @@
 package kube
 
+import "encoding/json"
+
 // kindclusterspec.go — this plugin's OWN view of the `kindcluster:` cluster template, and of
 // the `kubernetes:` policy body it projects for the Kustomize generator.
 //
@@ -15,15 +17,10 @@ package kube
 
 // kindclusterSpec is the kindcluster body this plugin provisions from.
 type kindclusterSpec struct {
-	Box               string                 `json:"box"`
-	KubeconfigContext string                 `json:"kubeconfig_context"`
-	DefaultNamespace  string                 `json:"default_namespace"`
-	AdmissionPolicy   string                 `json:"admission_policy"`
-	Defaults          kubernetesResourceView `json:"defaults"`
-	Storage           kubernetesStorageView  `json:"storage"`
-	Ingress           kubernetesIngressView  `json:"ingress"`
-	ImageDefault      kubernetesImageView    `json:"image_default"`
-	PodDefault        kubernetesPodView      `json:"pod_default"`
+	Box               string `json:"box"`
+	KubeconfigContext string `json:"kubeconfig_context"`
+	// The cluster policy, the SAME #ClusterPolicy fields the `kubernetes:` body writes.
+	clusterPolicyView
 
 	// engine selects the container engine kind provisions its node containers with.
 	Engine string `json:"engine"`
@@ -52,70 +49,32 @@ type kindPortMappingView struct {
 // the projection target. Its JSON tags are the authored ones, so a kindcluster template
 // projects onto EXACTLY the bytes a kubernetes template would send.
 type kubernetesPolicy struct {
-	Box               string                `json:"box"`
-	KubeconfigContext string                `json:"kubeconfig_context,omitempty"`
-	AdmissionPolicy   string                `json:"admission_policy,omitempty"`
-	DefaultNamespace  string                `json:"default_namespace,omitempty"`
-	Storage           kubernetesStorageView `json:"storage,omitempty"`
-	Ingress           kubernetesIngressView `json:"ingress,omitempty"`
-	ImageDefault      kubernetesImageView   `json:"image_default,omitempty"`
-	PodDefault        kubernetesPodView     `json:"pod_default,omitempty"`
-	// kubevirt carries the cluster-side KubeVirt knobs. The kindcluster projection never sets
-	// it (a kind cluster is not a KubeVirt venue), but the wire the generator consumes carries
-	// the key, so the field is here to keep the projection's bytes identical.
-	KubeVirt kubernetesKubeVirtView `json:"kubevirt,omitempty"`
-	Defaults kubernetesResourceView `json:"defaults,omitempty"`
+	Box               string `json:"box"`
+	KubeconfigContext string `json:"kubeconfig_context,omitempty"`
+	clusterPolicyView
 }
 
-// kubernetesStorageView mirrors the authored `storage:` sub-block.
-type kubernetesStorageView struct {
-	ClassDefault      string `json:"class_default,omitempty"`
-	ClassCheap        string `json:"class_cheap,omitempty"`
-	ClassEncrypted    string `json:"class_encrypted,omitempty"`
-	ClassFast         string `json:"class_fast,omitempty"`
-	AccessModeDefault string `json:"access_mode_default,omitempty"`
+// clusterPolicyView is plugin-substrate's #ClusterPolicy (DESIGN.cue #KubernetesFields), carried
+// through the projection: this plugin reads none of it, so `default:` rides verbatim and the
+// generator decodes it.
+type clusterPolicyView struct {
+	Default         json.RawMessage   `json:"default,omitempty"`
+	AdmissionPolicy []string          `json:"admission_policy,omitempty"`
+	Storage         *clusterNameView  `json:"storage,omitempty"`
+	Ingress         *clusterIngress   `json:"ingress,omitempty"`
+	Label           map[string]string `json:"label,omitempty"`
+	Annotation      map[string]string `json:"annotation,omitempty"`
 }
 
-// kubernetesIngressView mirrors the authored `ingress:` sub-block.
-type kubernetesIngressView struct {
-	Enabled         bool   `json:"enabled,omitempty"`
-	Class           string `json:"class,omitempty"`
-	CertIssuer      string `json:"cert_issuer,omitempty"`
-	PathTypeDefault string `json:"path_type_default,omitempty"`
+// clusterNameView is #ClusterStorage: the provisioner a claim gets when it names none.
+type clusterNameView struct {
+	Name string `json:"name,omitempty"`
 }
 
-// kubernetesImageView mirrors the authored `image_default:` sub-block.
-type kubernetesImageView struct {
-	PullPolicy  string   `json:"pull_policy,omitempty"`
-	PullSecrets []string `json:"pull_secrets,omitempty"`
-}
-
-// kubernetesPodView mirrors the authored `pod_default:` sub-block.
-type kubernetesPodView struct {
-	PriorityClass string            `json:"priority_class,omitempty"`
-	Tolerations   []map[string]any  `json:"tolerations,omitempty"`
-	NodeSelector  map[string]string `json:"node_selector,omitempty"`
-}
-
-// kubernetesKubeVirtView mirrors the authored `kubevirt:` sub-block (never populated by the
-// kindcluster projection; present so the wire keeps its key).
-type kubernetesKubeVirtView struct {
-	Enabled             bool     `json:"enabled,omitempty"`
-	CDIEnabled          bool     `json:"cdi_enabled,omitempty"`
-	CDINamespace        string   `json:"cdi_namespace,omitempty"`
-	UseEmulation        bool     `json:"use_emulation,omitempty"`
-	DefaultStorageClass string   `json:"default_storage_class,omitempty"`
-	DefaultInstancetype string   `json:"default_instancetype,omitempty"`
-	DefaultPreference   string   `json:"default_preference,omitempty"`
-	SnapshotClass       string   `json:"snapshot_class,omitempty"`
-	VirtctlVersion      string   `json:"virtctl_version,omitempty"`
-	FeatureGates        []string `json:"feature_gates,omitempty"`
-}
-
-// kubernetesResourceView mirrors the authored `defaults:` sub-block.
-type kubernetesResourceView struct {
-	Labels      map[string]string `json:"labels,omitempty"`
-	Annotations map[string]string `json:"annotations,omitempty"`
+// clusterIngress is #ClusterIngress: the ingress provisioner and its cert issuer.
+type clusterIngress struct {
+	Name   string `json:"name,omitempty"`
+	Issuer string `json:"issuer,omitempty"`
 }
 
 // kindclusterAsKubernetes projects a kindcluster cluster template onto the kubernetes policy
@@ -126,12 +85,6 @@ func kindclusterAsKubernetes(kc *kindclusterSpec) kubernetesPolicy {
 	return kubernetesPolicy{
 		Box:               kc.Box,
 		KubeconfigContext: kc.KubeconfigContext,
-		DefaultNamespace:  kc.DefaultNamespace,
-		AdmissionPolicy:   kc.AdmissionPolicy,
-		Defaults:          kc.Defaults,
-		Storage:           kc.Storage,
-		Ingress:           kc.Ingress,
-		ImageDefault:      kc.ImageDefault,
-		PodDefault:        kc.PodDefault,
+		clusterPolicyView: kc.clusterPolicyView,
 	}
 }

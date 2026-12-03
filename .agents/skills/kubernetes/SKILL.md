@@ -62,7 +62,7 @@ openclaw:
       path: /
       tls: true                     # → cert-manager annotation from the cluster template
     storage:
-      - {name: data, size: 20Gi, class_hint: fast, access: single-writer}
+      - {name: data, size: 20Gi, access: single-writer}
     probes:
       # Each probe is a bare #Op (spec/schema/deploy.cue #DeployProbes), and #Op is
       # CLOSED — there is no `http:` sugar inside probes:, because the plugin-verb
@@ -70,7 +70,7 @@ openclaw:
       liveness:  {command: curl -fsS http://localhost:8080/healthz}
       readiness: {command: curl -fsS http://localhost:8080/ready}
     deploy:
-      namespace: apps               # optional override of the cluster template default
+      namespace: apps               # optional override of the cluster's default placement namespace
       patches: []                   # escape hatch: strategic / JSON6902 patches
       raw: []                       # escape hatch: paths to raw manifests included verbatim
 ```
@@ -90,40 +90,33 @@ Explicit override: `deploy.workload: Deployment` (rare — prefer `kind:`).
 
 ## Cluster template (`kind: kubernetes`)
 
-One `kind: kubernetes` entity per cluster, declared name-first in `charly.yml`. The `kubernetes:` kind **absorbed the former `kind: cluster-profile` file** — `charly migrate` synthesizes a `kind: kubernetes` entry from any pre-existing `clusters/<name>.yaml`. It is the **only** place cluster-specific Kubernetes knobs live; a deploy reaches it by name through its `from:` cross-ref. The `kubernetes:` value carries the scalars (`box:` cross-ref, `kubeconfig_context:`, `admission_policy:`, `default_namespace:`) AND every non-scalar policy block (storage / ingress / secret / image_default / pod_default / defaults) — all inline in the `kubernetes:` value.
+One `kind: kubernetes` entity per cluster, declared name-first in `charly.yml`. The `kubernetes:` kind **absorbed the former `kind: cluster-profile` file** — `charly migrate` synthesizes a `kind: kubernetes` entry from any pre-existing `clusters/<name>.yaml`. It is the **only** place cluster-specific Kubernetes knobs live; a deploy reaches it by name through its `from:` cross-ref. Its policy is DESIGN's `#KubernetesFields` (the `kindcluster:` body writes the same policy): `kubeconfig_context:`, `kubeconfig:`, `admission_policy:` (a list), `storage:`, `ingress:`, `kubevirt:`, `label:`, `annotation:`, and the cluster's `default:` — a `#NodeDefault` whose `placement` its workloads take where they name none.
 
 ```yaml
 production:                          # a kind: kubernetes cluster template (name-first)
   kubernetes:
     box: ""                          # empty → a cluster-policy-only template (the workload box is named on the deploy)
     kubeconfig_context: gke_prod_us-east1
-    admission_policy: restricted     # restricted | baseline | privileged
-    default_namespace: apps
+    admission_policy: [restricted]   # restricted | baseline | privileged; restricted → runAsNonRoot + RuntimeDefault seccomp
     storage:
-      class_default: fast-ssd-retain
-      class_fast: fast-ssd
-      class_cheap: hdd-delete
-      class_encrypted: fast-ssd-luks
-      access_mode_default: ReadWriteOnce
+      name: fast-ssd-retain          # the storage class a claim gets when its placement names none
     ingress:
-      enabled: true
-      class: nginx
-      cert_issuer: letsencrypt-prod  # cert-manager ClusterIssuer
-      path_type_default: Prefix
-    secret:
-      backend: external-secrets      # external-secrets | sealed-secrets | raw
-      store: vault-prod
-      prefix: prod/
-    image_default:
-      pull_policy: IfNotPresent
-      pull_secrets: [regcred-prod]
-    pod_default:
-      priority_class: standard
-      tolerations: []
-      node_selector: {}
-    defaults:
-      labels: {managed-by: opencharly}
+      name: nginx                    # the ingress class; naming it is what generates an Ingress for expose.host
+      issuer: letsencrypt-prod       # cert-manager ClusterIssuer, annotated when expose.tls
+    default:
+      placement:                     # what every workload takes where it names none
+        namespace: apps
+        pull_policy: IfNotPresent
+        pull_secret: [regcred-prod]
+        priority: standard
+        node_selector: {pool: general}
+        toleration: []
+        storage: fast-ssd            # overrides storage.name for the workloads' claims
+    label: {managed-by: opencharly}
+    annotation: {owner: platform}
 ```
+
+A claim's access mode is the workload's own `access:` hint (`single-writer` / `many-writers` / `many-readers`), else `ReadWriteOnce`; an Ingress path is always `pathType: Prefix`.
 
 New cluster = write a new `kind: kubernetes` template; zero deploy changes.
 
@@ -136,7 +129,7 @@ New cluster = write a new `kind: kubernetes` template; zero deploy changes.
 │   ├── deployment.yaml              # or statefulset.yaml / daemonset.yaml / job.yaml / cronjob.yaml / pod.yaml
 │   ├── service.yaml
 │   ├── pvc-<name>.yaml              # per storage entry (Deployment/DaemonSet); StatefulSet uses volumeClaimTemplates
-│   ├── ingress.yaml                 # when expose.host set AND the kubernetes template's ingress.enabled
+│   ├── ingress.yaml                 # when expose.host is set AND the cluster names its ingress provisioner (ingress.name)
 │   └── raw/                         # copied from deploy.raw:
 └── overlays/
     └── <instance>/                  # "default" for bare name; "prod" for image/prod
@@ -174,7 +167,7 @@ charly deploy add openclaw                   # kubectl apply -k ...
 - `charly/k8s_generate.go` / `host_build_k8s_generate.go` are DELETED — the former "k8s-generate-kustomize" HostBuild seam they served is retired (K5-A item 6): the Kustomize GENERATION now runs entirely inside `candy/plugin-kube/materialize.go` (see above), and `candy/plugin-fleet/deploy_from_box.go`'s `charly deploy from-box` path calls `materializeKustomize` the same way. The generator itself still lives in `candy/plugin-k8sgen/k8sgen.go`, reached over `verb:k8sgen` peer dispatch, not a core shim
 - `candy/plugin-k8sgen/` — the compiled-in Kustomize GENERATOR candy (M13): `k8sgen.go` (the ported workload/service/pvc/ingress/kustomization builders + the workload-kind heuristic + `GenerateTree`), serving `verb:k8sgen`/`OpEmit` over `spec.KubernetesGenInput` → `spec.KubernetesGenReply` manifest docs; no client-go (split from the heavy external plugin-kube so it resolves in the project-less from-box path)
 - `candy/plugin-fleet/deploy_from_box.go` — the plugin-side `charly deploy from-box` Kubernetes path (`--cluster`), calling `materializeKustomize` the same way (`charly/fleet_from_box_cmd.go` is DELETED, K-wave 2 cone R2 — the pod path lives in `candy/plugin-fleet/from_box_pod.go`)
-- `sdk/deploykit/capabilities.go` — `CapabilityLabelMap` + completeness check, over `spec.BoxMetadata` (`charly/capabilities.go`, this row's former citation, no longer exists — see `/charly-internals:capabilities`)
+- `sdk/deploykit/capabilities.go` — `CapabilityLabelMap` + completeness check, over `spec.BoxMetadata` (see `/charly-internals:capabilities`)
 
 ## Related skills
 

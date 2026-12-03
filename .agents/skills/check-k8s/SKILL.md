@@ -56,8 +56,8 @@ A `kube:` step is a `check:` step.
 There is no `apply` and no `delete` method: a verb observes and never changes state
 (DESIGN.md §23 D-VERB-1). To change a cluster, the state change belongs to a deploy
 (the `deploy:kubernetes` lowering, `kubectl apply -k` on the egress-validated Kustomize
-tree) or to a `run:` step — never to a `check:` step. Both methods and the `manifest:`
-field that carried their YAML were removed in opencharly/plugin-kube#32.
+tree) or to a `run:` step — never to a `check:` step, so the verb has no write method and no
+`manifest:` field.
 
 The full kube-map field set: `name:`, `namespace:`, `label:`, `cluster:`,
 `kubeconfig:`, `kube_context:`, `kube_kind:`, `kube_count:`,
@@ -252,9 +252,8 @@ charly's core binary.
   K-wave W3a A3-phase-2). No client-go import, and no `kube:`-specific host
   seam, remains in core.
 
-There is no `charly/k8s_cmd.go`, `kubeMethods` table, `runKube` dispatcher,
-`posKube*` flag builder, or `k8sClusterFlags`/`LoadClusterProfile` symbol —
-all were removed when the verb was externalized.
+The verb lives entirely in this plugin; charly core carries no kube command, method table,
+dispatcher or cluster-profile loader of its own.
 
 ## Related skills
 
