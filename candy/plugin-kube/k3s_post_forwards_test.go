@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"gopkg.in/yaml.v3"
+	"os"
 	"strings"
 	"testing"
 
@@ -160,5 +161,48 @@ func TestDeployVMForwards_AuthoredDeployUnreadable_ErrorsLoudly(t *testing.T) {
 	_, err := deployVMForwards(context.Background(), exec, "k3s-vm", "rca-deploy4")
 	if err == nil || !strings.Contains(err.Error(), "reading the authored deploy") {
 		t.Fatalf("deployVMForwards: want an authored-deploy error, got %v", err)
+	}
+}
+
+// TestRewriteK3sServer_UnpublishedServerPort_ErrorsLoudly: a VM deploy whose publications do not
+// cover the kubeconfig's server port (only ssh is published) is refused, instead of silently
+// merging the guest-local server.
+func TestRewriteK3sServer_UnpublishedServerPort_ErrorsLoudly(t *testing.T) {
+	stubAuthoredProvide(t, nil, nil) // the authored node provides no k8s-api endpoint
+	stubPublication(t, map[string]spec.PublicationRecord{
+		"ssh": {Address: "127.0.0.1", Port: 41022, Mode: "derived"},
+	})
+	exec := sdk.NewInProcExecutor(&fakeExecutorServiceClient{projectDir: "/proj"})
+	kc := t.TempDir() + "/kubeconfig.yaml"
+	orig := "apiVersion: v1\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n  name: default\n"
+	if err := os.WriteFile(kc, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := rewriteK3sServerToForward(context.Background(), exec, kc, "k3s-vm", "rca-deploy4")
+	if err == nil || !strings.Contains(err.Error(), "publishes no host port for its kubeconfig's server") {
+		t.Fatalf("rewriteK3sServerToForward = %v, want a refusal naming the unpublished server port", err)
+	}
+	if b, _ := os.ReadFile(kc); string(b) != orig {
+		t.Fatalf("kubeconfig changed on refusal:\n%s", b)
+	}
+}
+
+// TestRewriteK3sServer_PublishedServerPort_Rewrites: the happy path the guard must not break.
+func TestRewriteK3sServer_PublishedServerPort_Rewrites(t *testing.T) {
+	stubAuthoredProvide(t, k8sAPIProvide(t), nil)
+	stubPublication(t, map[string]spec.PublicationRecord{
+		"k8s-api": {Address: "127.0.0.1", Port: 34325, Mode: "derived"},
+		"ssh":     {Address: "127.0.0.1", Port: 41022, Mode: "derived"},
+	})
+	exec := sdk.NewInProcExecutor(&fakeExecutorServiceClient{projectDir: "/proj"})
+	kc := t.TempDir() + "/kubeconfig.yaml"
+	if err := os.WriteFile(kc, []byte("apiVersion: v1\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n  name: default\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rewriteK3sServerToForward(context.Background(), exec, kc, "k3s-vm", "rca-deploy4"); err != nil {
+		t.Fatalf("rewriteK3sServerToForward: %v", err)
+	}
+	if b, _ := os.ReadFile(kc); !strings.Contains(string(b), "server: https://127.0.0.1:34325") {
+		t.Fatalf("kubeconfig not rewritten to the published port:\n%s", b)
 	}
 }

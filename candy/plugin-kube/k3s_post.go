@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 
 	"github.com/opencharly/sdk"
@@ -96,7 +97,8 @@ func rewriteK3sServerToForward(ctx context.Context, exec *sdk.Executor, retrieve
 	if err != nil {
 		return err
 	}
-	if len(published) == 0 {
+	if vmEntity == "" {
+		// pod/local (non-VM) k3s-server deploys: the kubeconfig's server is already host-reachable.
 		return nil
 	}
 	guestToHost := make(map[string]string, len(published))
@@ -109,7 +111,15 @@ func rewriteK3sServerToForward(ctx context.Context, exec *sdk.Executor, retrieve
 	}
 	out := deploykit.RewriteServerPorts(string(data), guestToHost)
 	if out == string(data) {
-		return nil
+		// A VM deploy whose kubeconfig server port no publication covers (no `provide: endpoint` for
+		// it, or a name that does not join a realized publication) would merge the guest-local
+		// server unchanged — the silent fallback this function exists to prevent. Refuse it.
+		guests := make([]string, 0, len(guestToHost))
+		for g := range guestToHost {
+			guests = append(guests, g)
+		}
+		sort.Strings(guests)
+		return fmt.Errorf("vm deploy %q publishes no host port for its kubeconfig's server (published guest ports: %v); provide the API endpoint (e.g. k8s-api on 6443) so it is published, rather than merge a guest-local kubeconfig", deployName, guests)
 	}
 	return os.WriteFile(retrievedPath, []byte(out), 0o600)
 }
