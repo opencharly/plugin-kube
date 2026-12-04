@@ -85,9 +85,9 @@ func invokeKubernetesPreresolve(ctx context.Context, req *pb.InvokeRequest) (*pb
 	if cluster == nil {
 		return nil, fmt.Errorf("deploy %q: kind:kubernetes cluster %q resolved to an empty value", p.Name, clusterName)
 	}
-	clusterJSON, err := json.Marshal(cluster)
+	clusterJSON, err := clusterBodyForGenerator(cluster)
 	if err != nil {
-		return nil, fmt.Errorf("deploy %q: marshal resolved cluster %q: %w", p.Name, clusterName, err)
+		return nil, fmt.Errorf("deploy %q: cluster %q: %w", p.Name, clusterName, err)
 	}
 
 	// Resolve image + capabilities — pure sdk/kit + sdk/deploykit, no LoadUnified needed (this
@@ -154,4 +154,15 @@ func hostProjectDir(ctx context.Context, exec *sdk.Executor, deployName string) 
 		return "", err
 	}
 	return reply.Dir, nil
+}
+
+// clusterBodyForGenerator returns the bytes the Kustomize generator decodes its cluster policy
+// from: the AUTHORED `kubernetes:` body the resolve envelope carries in Raw, the same bytes
+// plugin-fleet's from-box path sends. The envelope itself nests that body under `raw`, so
+// sending it would hide every policy key from the generator.
+func clusterBodyForGenerator(cluster *spec.ResolvedKubernetes) ([]byte, error) {
+	if len(cluster.Raw) == 0 {
+		return nil, fmt.Errorf("the resolved cluster carries no authored body")
+	}
+	return cluster.Raw, nil
 }
