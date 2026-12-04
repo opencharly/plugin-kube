@@ -9,7 +9,7 @@ description: '`charly deploy add`, `charly deploy from-box`, Kustomize manifest 
 
 ## Overview
 
-OpenCharly can deploy built images to a Kubernetes cluster by emitting a Kustomize `base/` + `overlays/` tree. The deployment schema stays **target-agnostic** — the deploy node describes *what the workload needs* (kind, replica, resources, exposure, storage, probes); a per-cluster **`kind: kubernetes` cluster template** (the `kubernetes:` entity, which absorbed the former cluster-profile file) supplies the Kubernetes-specific knobs (storage class, ingress class, cert issuer, secret backend).
+OpenCharly can deploy built images to a Kubernetes cluster by emitting a Kustomize `base/` + `overlays/` tree. The deployment schema stays **target-agnostic** — the deploy node describes *what the workload needs* (kind, replica, resources, exposure, storage, probes); a per-cluster **`kind: kubernetes` cluster template** (the `kubernetes:` entity) supplies the Kubernetes-specific knobs (storage class, ingress class, cert issuer, secret backend).
 
 Every box runtime contract is baked into OCI labels at build time, so **a Kubernetes deploy is possible without access to `charly.yml`** — the `charly deploy from-box` verb reads capabilities from the pushed image alone.
 
@@ -29,11 +29,11 @@ A **local-cluster sibling** reuses this same Kustomize + `kubectl` machinery: `k
 
 | Concern | Schema slot | OCI label home |
 |---|---|---|
-| **Build** — what goes INTO the image | `box.build:` (or legacy `BoxConfig`) | no (consumed at build) |
+| **Build** — what goes INTO the image | `box.build:` | no (consumed at build) |
 | **Capabilities** — box runtime contract | `box.capabilities:` (or layer rollups) | **yes** — every field under `ai.opencharly.*` |
 | **Deployment** — how to run the image | a name-first deploy node (substrate kind at the edge — here `kubernetes:`) in `charly.yml` + `~/.config/charly/charly.yml` overlay | no |
 
-The completeness invariant: every exported field on `spec.BoxMetadata` (there is no more `Capabilities` alias — see `/charly-internals:capabilities`) has a `CapabilityLabelMap` entry. A compile-time test enforces this — a new capability field without a label mapping fails the build. See `sdk/deploykit/capabilities.go`.
+The completeness invariant: every exported field on `spec.BoxMetadata` (the one capabilities type — see `/charly-internals:capabilities`) has a `CapabilityLabelMap` entry. A compile-time test enforces this — a new capability field without a label mapping fails the build. See `sdk/deploykit/capabilities.go`.
 
 ## Deployment schema — target-agnostic fields
 
@@ -62,7 +62,7 @@ openclaw:
       path: /
       tls: true                     # → cert-manager annotation from the cluster template
     storage:
-      - {name: data, size: 20Gi, class_hint: fast, access: single-writer}
+      - {name: data, size: 20Gi, access: single-writer}
     probes:
       # Each probe is a bare #Op (spec/schema/deploy.cue #DeployProbes), and #Op is
       # CLOSED — there is no `http:` sugar inside probes:, because the plugin-verb
@@ -70,12 +70,12 @@ openclaw:
       liveness:  {command: curl -fsS http://localhost:8080/healthz}
       readiness: {command: curl -fsS http://localhost:8080/ready}
     deploy:
-      namespace: apps               # optional override of the cluster template default
+      namespace: apps               # optional override of the cluster's default placement namespace
       patches: []                   # escape hatch: strategic / JSON6902 patches
       raw: []                       # escape hatch: paths to raw manifests included verbatim
 ```
 
-**Workload kind heuristic** (`selectWorkloadKind`, inside `candy/plugin-k8sgen/k8sgen.go` — the compiled-in generator candy itself; reached from `candy/plugin-kube/materialize.go`'s `materializeKustomize` via `verb:k8sgen`/`OpEmit` peer dispatch, PLUGIN-SIDE now — the former core `charly/k8s_generate.go` is deleted, K5-A item 6):
+**Workload kind heuristic** (`selectWorkloadKind`, in `candy/plugin-k8sgen/k8sgen.go`, the compiled-in generator candy; `candy/plugin-kube/materialize.go`'s `materializeKustomize` reaches it through `verb:k8sgen`/`OpEmit` peer dispatch):
 
 ```
 kind: service   + storage: []       → Deployment
@@ -90,40 +90,33 @@ Explicit override: `deploy.workload: Deployment` (rare — prefer `kind:`).
 
 ## Cluster template (`kind: kubernetes`)
 
-One `kind: kubernetes` entity per cluster, declared name-first in `charly.yml`. The `kubernetes:` kind **absorbed the former `kind: cluster-profile` file** — `charly migrate` synthesizes a `kind: kubernetes` entry from any pre-existing `clusters/<name>.yaml`. It is the **only** place cluster-specific Kubernetes knobs live; a deploy reaches it by name through its `from:` cross-ref. The `kubernetes:` value carries the scalars (`box:` cross-ref, `kubeconfig_context:`, `admission_policy:`, `default_namespace:`) AND every non-scalar policy block (storage / ingress / secret / image_default / pod_default / defaults) — all inline in the `kubernetes:` value.
+One `kind: kubernetes` entity per cluster, declared name-first in `charly.yml`; `charly migrate` synthesizes one from a `clusters/<name>.yaml` file. It is the **only** place cluster-specific Kubernetes knobs live; a deploy reaches it by name through its `from:` cross-ref. Its policy is DESIGN's `#KubernetesFields`: `kubeconfig_context:`, `kubeconfig:`, `admission_policy:` (a list), `storage:`, `ingress:`, `kubevirt:`, `label:`, `annotation:`, and the cluster's `default:` — a `#NodeDefault` whose `placement` its workloads take where they name none. A `kindcluster:` body writes `kubeconfig_context:` and the shared `#ClusterPolicy` subset — `default:`, `admission_policy:`, `storage:`, `ingress:`, `label:`, `annotation:` — and no `kubeconfig:` or `kubevirt:`: `#Kindcluster` is closed, so it rejects either key.
 
 ```yaml
 production:                          # a kind: kubernetes cluster template (name-first)
   kubernetes:
     box: ""                          # empty → a cluster-policy-only template (the workload box is named on the deploy)
     kubeconfig_context: gke_prod_us-east1
-    admission_policy: restricted     # restricted | baseline | privileged
-    default_namespace: apps
+    admission_policy: [restricted]   # restricted | baseline | privileged; restricted → runAsNonRoot + RuntimeDefault seccomp
     storage:
-      class_default: fast-ssd-retain
-      class_fast: fast-ssd
-      class_cheap: hdd-delete
-      class_encrypted: fast-ssd-luks
-      access_mode_default: ReadWriteOnce
+      name: fast-ssd-retain          # the storage class a claim gets when its placement names none
     ingress:
-      enabled: true
-      class: nginx
-      cert_issuer: letsencrypt-prod  # cert-manager ClusterIssuer
-      path_type_default: Prefix
-    secret:
-      backend: external-secrets      # external-secrets | sealed-secrets | raw
-      store: vault-prod
-      prefix: prod/
-    image_default:
-      pull_policy: IfNotPresent
-      pull_secrets: [regcred-prod]
-    pod_default:
-      priority_class: standard
-      tolerations: []
-      node_selector: {}
-    defaults:
-      labels: {managed-by: opencharly}
+      name: nginx                    # the ingress class; naming it is what generates an Ingress for expose.host
+      issuer: letsencrypt-prod       # cert-manager ClusterIssuer, annotated when expose.tls
+    default:
+      placement:                     # what every workload takes where it names none
+        namespace: apps
+        pull_policy: IfNotPresent
+        pull_secret: [regcred-prod]
+        priority: standard
+        node_selector: {pool: general}
+        toleration: []
+        storage: fast-ssd            # overrides storage.name for the workloads' claims
+    label: {managed-by: opencharly}
+    annotation: {owner: platform}
 ```
+
+A claim's access mode is the workload's own `access:` hint (`single-writer` / `many-writers` / `many-readers`), else `ReadWriteOnce`; an Ingress path is always `pathType: Prefix`.
 
 New cluster = write a new `kind: kubernetes` template; zero deploy changes.
 
@@ -136,7 +129,7 @@ New cluster = write a new `kind: kubernetes` template; zero deploy changes.
 │   ├── deployment.yaml              # or statefulset.yaml / daemonset.yaml / job.yaml / cronjob.yaml / pod.yaml
 │   ├── service.yaml
 │   ├── pvc-<name>.yaml              # per storage entry (Deployment/DaemonSet); StatefulSet uses volumeClaimTemplates
-│   ├── ingress.yaml                 # when expose.host set AND the kubernetes template's ingress.enabled
+│   ├── ingress.yaml                 # when expose.host is set AND the cluster names its ingress provisioner (ingress.name)
 │   └── raw/                         # copied from deploy.raw:
 └── overlays/
     └── <instance>/                  # "default" for bare name; "prod" for image/prod
@@ -154,7 +147,7 @@ deploy generation instead of reaching the cluster. Owned by `/charly-internals:e
 
 ## Source-less deploy — `charly deploy from-box`
 
-Proves the self-contained image invariant: a deploy pipeline with **no access to `charly.yml`** can still produce a correct Kustomize tree.
+Proves the self-contained image invariant: a deploy pipeline with **no access to `charly.yml`** can produce a correct Kustomize tree.
 
 ```bash
 # On a machine that doesn't have the source repo:
@@ -168,13 +161,13 @@ charly deploy add openclaw                   # kubectl apply -k ...
 
 ## Relevant code
 
-- `spec/spec/cue_types_gen.go` (generated) — `KubernetesDeploy` (`KubernetesDeployConfig`, the deploy's `deploy:` deploy-knobs block: namespace / workload override / patches / raw; the former `charly/k8s_config.go` is DELETED, K-wave 2)
-- `spec/spec/cue_types_gen.go` (generated) — `KubernetesSpec` (the `kind: kubernetes` cluster template; absorbed the former `ClusterProfile` / `clusters/*.yaml`)
-- `candy/plugin-kube/preresolve.go` — the PLUGIN-side `deploy:kubernetes` preresolver (F6/FINAL-K5-unit-6a, relocated from the DELETED `charly/k8s_deploy_preresolve.go`). `target: kubernetes` is an EXTERNAL deploy substrate (F1): it resolves out-of-process to candy/plugin-kube's `deploy:kubernetes` provider (beside its `kube:` verb), NOT a compiled-in deploy target. The preresolver resolves the image Capabilities + the `kind: kubernetes` cluster template by self-loading the project PLUGIN-SIDE (`sdk/loaderkit.ResolveKubernetesEntityViaExecutor`, K-wave W3a A3-phase-2 — no HostBuild round trip remains for this lookup), runs `materializeKustomize` (`materialize.go`) — which InvokeProviders the compiled-in `verb:k8sgen`/`OpEmit` for the manifest docs and `verb:egress`/`OpValidate` to validate each one, entirely peer-to-peer, no host round trip — and ships the egress-validated overlay path in `DeployVenue.Substrate`; the plugin runs `kubectl --context <ctx> apply -k`. The user-facing surface (schema, cluster templates, Kustomize output) is unchanged. See `/charly-internals:install-plan` + `/charly-internals:plugin`.
-- `charly/k8s_generate.go` / `host_build_k8s_generate.go` are DELETED — the former "k8s-generate-kustomize" HostBuild seam they served is retired (K5-A item 6): the Kustomize GENERATION now runs entirely inside `candy/plugin-kube/materialize.go` (see above), and `candy/plugin-fleet/deploy_from_box.go`'s `charly deploy from-box` path calls `materializeKustomize` the same way. The generator itself still lives in `candy/plugin-k8sgen/k8sgen.go`, reached over `verb:k8sgen` peer dispatch, not a core shim
+- `spec/spec/cue_types_gen.go` (generated) — `KubernetesDeploy`, the deploy's `deploy:` knobs block: namespace / workload override / patches / raw / helm_charts
+- plugin-substrate's `candy/plugin-substrate/schema/kubernetes.cue` and `schema/kindcluster.cue` — the `#Kubernetes` and `#Kindcluster` cluster-template bodies and the `#ClusterPolicy` they share; no module generates a Go type for them, so each reader decodes the fields it uses
+- `candy/plugin-kube/preresolve.go` — the PLUGIN-side `deploy:kubernetes` preresolver. `target: kubernetes` is an EXTERNAL deploy substrate (F1): it resolves out-of-process to candy/plugin-kube's `deploy:kubernetes` provider (beside its `kube:` verb), NOT a compiled-in deploy target. The preresolver resolves the image Capabilities + the `kind: kubernetes` cluster template by self-loading the project PLUGIN-SIDE (`sdk/loaderkit.ResolveKubernetesEntityViaExecutor`, with no host round trip), runs `materializeKustomize` (`materialize.go`) — which InvokeProviders the compiled-in `verb:k8sgen`/`OpEmit` for the manifest docs and `verb:egress`/`OpValidate` to validate each one, entirely peer-to-peer, no host round trip — and ships the egress-validated overlay path in `DeployVenue.Substrate`; the plugin runs `kubectl --context <ctx> apply -k`. See `/charly-internals:install-plan` + `/charly-internals:plugin`.
+- The Kustomize generation runs inside `candy/plugin-kube/materialize.go` (see above). The generator is `candy/plugin-k8sgen/k8sgen.go`, reached over `verb:k8sgen` peer dispatch; charly's core holds no Kubernetes generation code.
 - `candy/plugin-k8sgen/` — the compiled-in Kustomize GENERATOR candy (M13): `k8sgen.go` (the ported workload/service/pvc/ingress/kustomization builders + the workload-kind heuristic + `GenerateTree`), serving `verb:k8sgen`/`OpEmit` over `spec.KubernetesGenInput` → `spec.KubernetesGenReply` manifest docs; no client-go (split from the heavy external plugin-kube so it resolves in the project-less from-box path)
-- `candy/plugin-fleet/deploy_from_box.go` — the plugin-side `charly deploy from-box` Kubernetes path (`--cluster`), calling `materializeKustomize` the same way (`charly/fleet_from_box_cmd.go` is DELETED, K-wave 2 cone R2 — the pod path lives in `candy/plugin-fleet/from_box_pod.go`)
-- `sdk/deploykit/capabilities.go` — `CapabilityLabelMap` + completeness check, over `spec.BoxMetadata` (`charly/capabilities.go`, this row's former citation, no longer exists — see `/charly-internals:capabilities`)
+- `candy/plugin-fleet/deploy_from_box.go` — the plugin-side `charly deploy from-box` Kubernetes path (`--cluster`), calling `materializeKustomize` the same way; its pod path is `candy/plugin-fleet/from_box_pod.go`
+- `sdk/deploykit/capabilities.go` — `CapabilityLabelMap` + completeness check, over `spec.BoxMetadata` (see `/charly-internals:capabilities`)
 
 ## Related skills
 

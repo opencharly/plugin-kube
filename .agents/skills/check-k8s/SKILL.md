@@ -56,8 +56,8 @@ A `kube:` step is a `check:` step.
 There is no `apply` and no `delete` method: a verb observes and never changes state
 (DESIGN.md §23 D-VERB-1). To change a cluster, the state change belongs to a deploy
 (the `deploy:kubernetes` lowering, `kubectl apply -k` on the egress-validated Kustomize
-tree) or to a `run:` step — never to a `check:` step. Both methods and the `manifest:`
-field that carried their YAML were removed in opencharly/plugin-kube#32.
+tree) or to a `run:` step — never to a `check:` step, so the verb has no write method and no
+`manifest:` field.
 
 The full kube-map field set: `name:`, `namespace:`, `label:`, `cluster:`,
 `kubeconfig:`, `kube_context:`, `kube_kind:`, `kube_count:`,
@@ -85,8 +85,7 @@ resolves the `cluster:` profile to a concrete kubeconfig context via the generic
 `k3s-server`) provisions a cluster whose kubeconfig is merged into the
 default kubeconfig under a context named after the deploy (the plugin-side
 `k3s-post-provision` finalization dispatched by `candy/plugin-fleet`'s
-`k3sPostProvision` (InvokeProviding `verb:kube` peer-to-peer — the former
-core `invokeKubePluginWithBroker` seam is deleted), which retrieves the
+`k3sPostProvision`, which InvokeProviders `verb:kube` peer-to-peer and retrieves the
 kubeconfig, rewrites its
 guest-forwarded server, and merges it via `mergeKubeconfig` — all inside
 `candy/plugin-kube`), so a plan step can then address it with `cluster: k3s-srv`:
@@ -217,9 +216,7 @@ charly's core binary.
     (so the `k8s.io/client-go/tools/clientcmd` dependency lives here too, not
     in core). Called DIRECTLY by this same plugin's `k3s_post.go`
     (`k3sPostProvision`) — no separate host-orchestrated merge round-trip.
-  - `k3s_post.go` — the WHOLE k3s post-provision finalization (S3, FINAL/K5
-    unit 6, relocated wholesale from the former `charly/k3s_post.go`, itself
-    now DELETED — see below): `k3sPostProvision` checks the retrieved-kubeconfig
+  - `k3s_post.go` — the WHOLE k3s post-provision finalization: `k3sPostProvision` checks the retrieved-kubeconfig
     path, rewrites its GUEST-local server URL to the HOST port the deployment
     publishes it on (DESIGN D-PUB-1). `deployVMForwards` joins the endpoints the
     deploy's AUTHORED node provides (`provide: {endpoint: {k8s-api: {port: 6443}}}`,
@@ -227,34 +224,26 @@ charly's core binary.
     `publication` records (read PLUGIN-SIDE from the per-host state via
     `sdk/loaderkit.LoadHostDeployConfigViaExecutor`) through the one
     `deploykit.PublishedGuestPorts`; a deploy with no realized publication refuses
-    rather than merge a guest-local kubeconfig (a FIX-ROUND regression fix: a direct
-    `deploykit.LoadDeployConfigForRead` call from this out-of-process plugin
-    silently found nothing every time, since `deploykit.DeployStateHost` is
-    wired only by charly-core's own `init()`), then calls `mergeKubeconfig`
-    directly.
+    rather than merge a guest-local kubeconfig. It reads the host state through the
+    executor because `deploykit.DeployStateHost` is wired only by charly-core's own
+    `init()`, so a direct `deploykit.LoadDeployConfigForRead` from this
+    out-of-process plugin finds nothing. It then calls `mergeKubeconfig` directly.
   - `schema/kube.cue` — the plugin's served CUE schema: the `#KubeInput` def
     carries the method enum + every kube modifier, served over the Describe
-    channel and spliced onto the base for validation. Authoring is unchanged
-    (`kube: nodes`, not `plugin: kube`); the internal plugin/plugin_input wire
+    channel and spliced onto the base for validation. A step authors
+    `kube: nodes`, not `plugin: kube`; the internal plugin/plugin_input wire
     envelope the sugar desugars to is never authored.
-- `charly/k8s_plugin.go` / `charly/k3s_post.go` / `charly/k8s_config.go` are
-  ALL DELETED — the former core seam that built a synthetic `kube:` `#Op` and
-  dispatched it to the plugin WITH the reverse-channel broker
-  (`invokeKubePluginWithBroker`) is gone. `candy/plugin-fleet`'s own
-  `k3sPostProvision` (`secrets_artifacts.go`) InvokeProviders `verb:kube`
-  peer-to-peer directly (`exec.InvokeProvider(ctx, "verb", "kube", …)`, with
-  an explicit `kit.ShellExecutor{}` venue override reproducing the original
-  "broker only, no live venue" contract) to trigger the
-  `k3s-post-provision` method. The retrieve-check, port-forward rewrite, and
-  merge all run INSIDE `candy/plugin-kube` (see `k3s_post.go` above); the
-  cluster-template lookup that used to need `charly/k8s_config.go`'s
-  `findKubernetesSpec` now self-loads plugin-side too (`sdk/loaderkit.ResolveKubernetesEntityViaExecutor`,
-  K-wave W3a A3-phase-2). No client-go import, and no `kube:`-specific host
-  seam, remains in core.
+- `candy/plugin-fleet`'s own `k3sPostProvision` (`secrets_artifacts.go`)
+  InvokeProviders `verb:kube` peer-to-peer (`exec.InvokeProvider(ctx, "verb",
+  "kube", …)`, with an explicit `kit.ShellExecutor{}` venue override: a broker,
+  no live venue) to trigger the `k3s-post-provision` method. The
+  retrieve-check, port-forward rewrite, and merge all run INSIDE
+  `candy/plugin-kube` (see `k3s_post.go` above), and the cluster-template
+  lookup self-loads plugin-side (`sdk/loaderkit.ResolveKubernetesEntityViaExecutor`).
+  Core has no client-go import and no `kube:`-specific host seam.
 
-There is no `charly/k8s_cmd.go`, `kubeMethods` table, `runKube` dispatcher,
-`posKube*` flag builder, or `k8sClusterFlags`/`LoadClusterProfile` symbol —
-all were removed when the verb was externalized.
+The verb lives entirely in this plugin; charly core carries no kube command, method table,
+dispatcher or cluster-profile loader of its own.
 
 ## Related skills
 

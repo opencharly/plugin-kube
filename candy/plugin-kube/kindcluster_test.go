@@ -40,15 +40,14 @@ func TestKindProviderForEngine_MapsTheCapabilityData(t *testing.T) {
 
 // TestKindProviderForEngine_RejectsUnsupportedWord is the R3/R7 arm for the silent
 // fallback: container.EngineBinary resolves an unknown/empty word to
-// spec.DefaultContainerEngine (podman), so the pre-change path provisioned a
-// podman-backed cluster for `engine: containerd` under the old vocabulary — and
-// would do the same for any typo. kindProviderForEngine must return an ERROR and
-// name the supported set, never a provider.
+// spec.DefaultContainerEngine (podman), so a resolution through it would provision a
+// podman-backed cluster for any word outside the engine vocabulary, a typo included.
+// kindProviderForEngine must return an ERROR and name the supported set, never a provider.
 //
-// `nerdctl` is included deliberately: it is the DELETED engine word (spec#266), so
-// it is exactly the word a deploy might still carry, and it must not silently run
-// podman. This test fails against the pre-change resolution (which returned
-// "podman", nil for every one of these).
+// `nerdctl` is included deliberately: it is no engine word (the engine is `containerd`,
+// driven through its nerdctl CLI), so it is exactly the word an author might write, and it
+// must not silently run podman. This test fails against a resolution that returns
+// "podman", nil for any of these.
 func TestKindProviderForEngine_RejectsUnsupportedWord(t *testing.T) {
 	for _, word := range []string{"bogus", "nerdctl", "Podman", ""} {
 		provider, err := kindProviderForEngine(word)
@@ -155,23 +154,46 @@ func TestKindClusterName_Sanitized(t *testing.T) {
 	}
 }
 
+// TestKindclusterAsKubernetes_ProjectsPolicy decodes a kindcluster body that authors every
+// #ClusterPolicy field and pins the projection: each policy key arrives as the authored bytes,
+// and the projected body carries exactly the identity keys plus the #ClusterPolicy keys — the
+// kind topology (engine/node_image/nodes) stays behind.
 func TestKindclusterAsKubernetes_ProjectsPolicy(t *testing.T) {
-	kc := &kindclusterSpec{
-		KubeconfigContext: "kind-lab",
-		DefaultNamespace:  "apps",
-		AdmissionPolicy:   "restricted",
-		Storage:           kubernetesStorageView{ClassDefault: "standard"},
-		Ingress:           kubernetesIngressView{Enabled: true, Class: "nginx"},
+	policy := map[string]string{
+		"default":          `{"placement":{"namespace":"apps"}}`,
+		"admission_policy": `["restricted","baseline"]`,
+		"storage":          `{"name":"standard"}`,
+		"ingress":          `{"name":"nginx","issuer":"letsencrypt"}`,
+		"label":            `{"team":"infra"}`,
+		"annotation":       `{"note":"x"}`,
 	}
-	kub := kindclusterAsKubernetes(kc)
-	if kub.KubeconfigContext != "kind-lab" || kub.DefaultNamespace != "apps" || kub.AdmissionPolicy != "restricted" {
-		t.Errorf("identity fields not projected: %+v", kub)
+	body := `{"box":"lab","kubeconfig_context":"kind-lab","engine":"docker","node_image":"kindest/node:v1","nodes":[{"role":"control-plane"}]`
+	for k, v := range policy {
+		body += `,"` + k + `":` + v
 	}
-	if kub.Storage.ClassDefault != "standard" {
-		t.Errorf("storage policy not projected: %+v", kub.Storage)
+	body += "}"
+	var kc kindclusterSpec
+	if err := json.Unmarshal([]byte(body), &kc); err != nil {
+		t.Fatalf("decode kindcluster body: %v", err)
 	}
-	if !kub.Ingress.Enabled || kub.Ingress.Class != "nginx" {
-		t.Errorf("ingress policy not projected: %+v", kub.Ingress)
+	out, err := json.Marshal(kindclusterAsKubernetes(&kc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode projection: %v", err)
+	}
+	for k, want := range policy {
+		if string(got[k]) != want {
+			t.Errorf("projected %s = %s, want the authored %s", k, got[k], want)
+		}
+	}
+	if string(got["box"]) != `"lab"` || string(got["kubeconfig_context"]) != `"kind-lab"` {
+		t.Errorf("identity fields not projected: %s", out)
+	}
+	if len(got) != len(policy)+2 {
+		t.Errorf("projection carries %d keys, want the 2 identity keys plus the %d #ClusterPolicy keys: %s", len(got), len(policy), out)
 	}
 }
 
@@ -195,33 +217,32 @@ func TestFirstContainerImage_WalksAllWorkloadShapes(t *testing.T) {
 	}
 }
 
-// TestKindclusterAsKubernetes_JSONShape pins the projection's WIRE, byte for byte. The bytes
-// below were captured from the implementation this change replaces (the contract's
-// spec.Kubernetes marshalled with the same input), so this test fails if the plugin's own view
-// ever emits a different request body to the Kustomize generator — the one property that
-// makes "the body moved, the behaviour did not" checkable rather than asserted.
+// TestKindclusterAsKubernetes_JSONShape pins the projection's WIRE, byte for byte: the
+// #ClusterPolicy keys (DESIGN.cue #KubernetesFields) the Kustomize generator decodes, with the
+// authored `default:` carried verbatim and nothing the kindcluster body did not set.
 func TestKindclusterAsKubernetes_JSONShape(t *testing.T) {
 	kc := &kindclusterSpec{
 		KubeconfigContext: "kind-lab",
-		DefaultNamespace:  "apps",
-		AdmissionPolicy:   "restricted",
-		Storage:           kubernetesStorageView{ClassDefault: "standard"},
-		Ingress:           kubernetesIngressView{Enabled: true, Class: "nginx"},
+		clusterPolicyView: clusterPolicyView{
+			Default:         json.RawMessage(`{"placement":{"namespace":"apps"}}`),
+			AdmissionPolicy: json.RawMessage(`["restricted"]`),
+			Storage:         json.RawMessage(`{"name":"standard"}`),
+			Ingress:         json.RawMessage(`{"name":"nginx"}`),
+		},
 	}
 	got, err := json.Marshal(kindclusterAsKubernetes(kc))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"box":"","kubeconfig_context":"kind-lab","admission_policy":"restricted","default_namespace":"apps","storage":{"class_default":"standard"},"ingress":{"enabled":true,"class":"nginx"},"image_default":{},"pod_default":{},"kubevirt":{},"defaults":{}}`
+	want := `{"box":"","kubeconfig_context":"kind-lab","default":{"placement":{"namespace":"apps"}},"admission_policy":["restricted"],"storage":{"name":"standard"},"ingress":{"name":"nginx"}}`
 	if string(got) != want {
 		t.Fatalf("projection wire changed:\n got %s\nwant %s", got, want)
 	}
 }
 
-// TestKindclusterSpec_DecodesAuthoredBody is the test the resolver's path needs and did not
-// have: it decodes a REPRESENTATIVE kindcluster body — every field the plugin reads populated —
-// through the same json.Unmarshal the resolver performs, and asserts each value lands on its
-// field. A tag that diverges from the authored schema (nodes/node_image/engine, the policy
+// TestKindclusterSpec_DecodesAuthoredBody pins the resolver's path: it decodes a
+// REPRESENTATIVE kindcluster body — every field the plugin reads populated — through the same
+// json.Unmarshal the resolver performs, and asserts each value lands on its field. A tag that diverges from the authored schema (nodes/node_image/engine, the policy
 // sub-blocks) drops data silently, so this is what makes "read the body through the plugin's
 // own view" checkable. It then proves the decoded view DRIVES the two consumers: the kind
 // config renderer and the Kustomize projection.
@@ -229,13 +250,12 @@ func TestKindclusterSpec_DecodesAuthoredBody(t *testing.T) {
 	body := []byte(`{
 	  "box": "lab",
 	  "kubeconfig_context": "kind-lab",
-	  "default_namespace": "apps",
-	  "admission_policy": "restricted",
-	  "defaults": {"labels": {"team": "infra"}, "annotations": {"note": "x"}},
-	  "storage": {"class_default": "standard", "class_fast": "fast", "class_cheap": "cheap", "class_encrypted": "enc", "access_mode_default": "ReadWriteOnce"},
-	  "ingress": {"enabled": true, "class": "nginx", "cert_issuer": "letsencrypt", "path_type_default": "Prefix"},
-	  "image_default": {"pull_policy": "Always", "pull_secrets": ["regcred"]},
-	  "pod_default": {"priority_class": "high", "node_selector": {"pool": "ci"}, "tolerations": [{"key": "dedicated", "operator": "Exists"}]},
+	  "default": {"placement": {"namespace": "apps", "pull_policy": "Always", "pull_secret": ["regcred"], "priority": "high", "node_selector": {"pool": "ci"}, "toleration": [{"key": "dedicated", "operator": "Exists"}]}},
+	  "admission_policy": ["restricted"],
+	  "label": {"team": "infra"},
+	  "annotation": {"note": "x"},
+	  "storage": {"name": "standard"},
+	  "ingress": {"name": "nginx", "issuer": "letsencrypt"},
 	  "engine": "docker",
 	  "node_image": "kindest/node:v1.36.4@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 	  "nodes": [
@@ -250,23 +270,33 @@ func TestKindclusterSpec_DecodesAuthoredBody(t *testing.T) {
 	}
 
 	// identity + policy sub-blocks
-	if kc.Box != "lab" || kc.KubeconfigContext != "kind-lab" || kc.DefaultNamespace != "apps" || kc.AdmissionPolicy != "restricted" {
+	if kc.Box != "lab" || kc.KubeconfigContext != "kind-lab" || string(kc.AdmissionPolicy) != `["restricted"]` {
 		t.Fatalf("identity fields not decoded: %+v", kc)
 	}
-	if kc.Defaults.Labels["team"] != "infra" || kc.Defaults.Annotations["note"] != "x" {
-		t.Errorf("defaults not decoded: %+v", kc.Defaults)
+	if string(kc.Label) != `{"team": "infra"}` || string(kc.Annotation) != `{"note": "x"}` {
+		t.Errorf("label/annotation not decoded: %s %s", kc.Label, kc.Annotation)
 	}
-	if kc.Storage.ClassDefault != "standard" || kc.Storage.ClassFast != "fast" || kc.Storage.ClassCheap != "cheap" || kc.Storage.ClassEncrypted != "enc" || kc.Storage.AccessModeDefault != "ReadWriteOnce" {
-		t.Errorf("storage not decoded: %+v", kc.Storage)
+	if string(kc.Storage) != `{"name": "standard"}` {
+		t.Errorf("storage not decoded: %s", kc.Storage)
 	}
-	if !kc.Ingress.Enabled || kc.Ingress.Class != "nginx" || kc.Ingress.CertIssuer != "letsencrypt" || kc.Ingress.PathTypeDefault != "Prefix" {
-		t.Errorf("ingress not decoded: %+v", kc.Ingress)
+	if string(kc.Ingress) != `{"name": "nginx", "issuer": "letsencrypt"}` {
+		t.Errorf("ingress not decoded: %s", kc.Ingress)
 	}
-	if kc.ImageDefault.PullPolicy != "Always" || len(kc.ImageDefault.PullSecrets) != 1 || kc.ImageDefault.PullSecrets[0] != "regcred" {
-		t.Errorf("image_default not decoded: %+v", kc.ImageDefault)
+	var def struct {
+		Placement struct {
+			Namespace  string           `json:"namespace"`
+			PullPolicy string           `json:"pull_policy"`
+			PullSecret []string         `json:"pull_secret"`
+			Priority   string           `json:"priority"`
+			Selector   map[string]any   `json:"node_selector"`
+			Toleration []map[string]any `json:"toleration"`
+		} `json:"placement"`
 	}
-	if kc.PodDefault.PriorityClass != "high" || kc.PodDefault.NodeSelector["pool"] != "ci" || len(kc.PodDefault.Tolerations) != 1 {
-		t.Errorf("pod_default not decoded: %+v", kc.PodDefault)
+	if err := json.Unmarshal(kc.Default, &def); err != nil {
+		t.Fatalf("default not carried as the authored JSON: %v", err)
+	}
+	if pl := def.Placement; pl.Namespace != "apps" || pl.PullPolicy != "Always" || len(pl.PullSecret) != 1 || pl.Priority != "high" || pl.Selector["pool"] != "ci" || len(pl.Toleration) != 1 {
+		t.Errorf("default placement not carried: %+v", pl)
 	}
 
 	// the kind topology — what the renderer reads
@@ -314,7 +344,7 @@ func TestKindclusterSpec_DecodesAuthoredBody(t *testing.T) {
 
 	// and it DRIVES the projection: the decoded policy is what the generator sees.
 	kub := kindclusterAsKubernetes(&kc)
-	if kub.KubeconfigContext != "kind-lab" || kub.DefaultNamespace != "apps" || kub.Storage.ClassFast != "fast" || !kub.Ingress.Enabled || kub.Ingress.CertIssuer != "letsencrypt" {
+	if kub.KubeconfigContext != "kind-lab" || string(kub.Default) != string(kc.Default) || string(kub.Storage) != string(kc.Storage) || string(kub.Ingress) != string(kc.Ingress) {
 		t.Errorf("projection lost the decoded policy: %+v", kub)
 	}
 }
