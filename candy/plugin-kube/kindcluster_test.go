@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/opencharly/spec/climodel"
 	"github.com/opencharly/spec/spec"
 )
 
@@ -282,21 +283,14 @@ func TestKindclusterSpec_DecodesAuthoredBody(t *testing.T) {
 	if string(kc.Ingress) != `{"name": "nginx", "issuer": "letsencrypt"}` {
 		t.Errorf("ingress not decoded: %s", kc.Ingress)
 	}
-	var def struct {
-		Placement struct {
-			Namespace  string           `json:"namespace"`
-			PullPolicy string           `json:"pull_policy"`
-			PullSecret []string         `json:"pull_secret"`
-			Priority   string           `json:"priority"`
-			Selector   map[string]any   `json:"node_selector"`
-			Toleration []map[string]any `json:"toleration"`
-		} `json:"placement"`
+	// The carried `default` is the contract's #NodeDefault: decoded and validated by the pinned
+	// spec, so its placement's pull_policy must be one of the contract's words.
+	var def spec.NodeDefault
+	if err := climodel.DecodeGeneratedJSON("#NodeDefault", kc.Default, &def); err != nil {
+		t.Fatalf("default is not a valid #NodeDefault: %v", err)
 	}
-	if err := json.Unmarshal(kc.Default, &def); err != nil {
-		t.Fatalf("default not carried as the authored JSON: %v", err)
-	}
-	if pl := def.Placement; pl.Namespace != "apps" || pl.PullPolicy != "always" || len(pl.PullSecret) != 1 || pl.Priority != "high" || pl.Selector["pool"] != "ci" || len(pl.Toleration) != 1 {
-		t.Errorf("default placement not carried: %+v", pl)
+	if pl := def.Placement; pl.Namespace != "apps" || pl.PullPolicy != "always" || len(pl.PullSecret) != 1 || pl.Priority != "high" || pl.NodeSelector["pool"] != "ci" || len(pl.Toleration) != 1 {
+		t.Errorf("default placement not carried: %+v", def.Placement)
 	}
 
 	// the kind topology — what the renderer reads
@@ -346,5 +340,25 @@ func TestKindclusterSpec_DecodesAuthoredBody(t *testing.T) {
 	kub := kindclusterAsKubernetes(&kc)
 	if kub.KubeconfigContext != "kind-lab" || string(kub.Default) != string(kc.Default) || string(kub.Storage) != string(kc.Storage) || string(kub.Ingress) != string(kc.Ingress) {
 		t.Errorf("projection lost the decoded policy: %+v", kub)
+	}
+}
+
+// TestKindclusterDefault_PullPolicyWords: a kindcluster's `default.placement.pull_policy` is the
+// contract's word (spec `_pullPolicy`, DESIGN D-NAME-2/3). The pinned spec accepts always,
+// if_missing and never, and refuses Kubernetes' own names, which only a generator writes.
+func TestKindclusterDefault_PullPolicyWords(t *testing.T) {
+	decode := func(word string) error {
+		var def spec.NodeDefault
+		return climodel.DecodeGeneratedJSON("#NodeDefault", []byte(`{"placement": {"pull_policy": "`+word+`"}}`), &def)
+	}
+	for _, w := range []string{"always", "if_missing", "never"} {
+		if err := decode(w); err != nil {
+			t.Errorf("pull_policy %q refused: %v", w, err)
+		}
+	}
+	for _, w := range []string{"Always", "IfNotPresent", "Never"} {
+		if decode(w) == nil {
+			t.Errorf("pull_policy %q accepted: a cluster's own name is a native, never a word", w)
+		}
 	}
 }
