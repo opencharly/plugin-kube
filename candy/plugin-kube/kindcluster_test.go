@@ -250,7 +250,7 @@ func TestKindclusterSpec_DecodesAuthoredBody(t *testing.T) {
 	body := []byte(`{
 	  "box": "lab",
 	  "kubeconfig_context": "kind-lab",
-	  "default": {"placement": {"namespace": "apps", "pull_policy": "Always", "pull_secret": ["regcred"], "priority": "high", "node_selector": {"pool": "ci"}, "toleration": [{"key": "dedicated", "operator": "Exists"}]}},
+	  "default": {"placement": {"namespace": "apps", "pull_policy": "always", "pull_secret": ["regcred"], "priority": "high", "node_selector": {"pool": "ci"}, "toleration": [{"key": "dedicated", "operator": "Exists"}]}},
 	  "admission_policy": ["restricted"],
 	  "label": {"team": "infra"},
 	  "annotation": {"note": "x"},
@@ -295,7 +295,7 @@ func TestKindclusterSpec_DecodesAuthoredBody(t *testing.T) {
 	if err := json.Unmarshal(kc.Default, &def); err != nil {
 		t.Fatalf("default not carried as the authored JSON: %v", err)
 	}
-	if pl := def.Placement; pl.Namespace != "apps" || pl.PullPolicy != "Always" || len(pl.PullSecret) != 1 || pl.Priority != "high" || pl.Selector["pool"] != "ci" || len(pl.Toleration) != 1 {
+	if pl := def.Placement; pl.Namespace != "apps" || pl.PullPolicy != "always" || len(pl.PullSecret) != 1 || pl.Priority != "high" || pl.Selector["pool"] != "ci" || len(pl.Toleration) != 1 {
 		t.Errorf("default placement not carried: %+v", pl)
 	}
 
