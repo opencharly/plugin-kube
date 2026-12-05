@@ -106,7 +106,7 @@ production:                          # a kind: kubernetes cluster template (name
     default:
       placement:                     # what every workload takes where it names none
         namespace: apps
-        pull_policy: IfNotPresent
+        pull_policy: if_missing        # always | if_missing | never; the generator writes Kubernetes' own name
         pull_secret: [regcred-prod]
         priority: standard
         node_selector: {pool: general}
