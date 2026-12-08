@@ -49,11 +49,12 @@ func NewProvider() pb.ProviderServer { return &provider{} }
 // contract on core #Deploy / #Kubernetes (the `kubernetes:` node + the `deploy:` block) and
 // carries an EMPTY InputDef.
 func NewMeta() pb.PluginMetaServer {
-	return sdk.NewMeta("2026.174.1200",
+	return sdk.NewMeta(
 		[]sdk.ProvidedCapability{
 			{Class: "verb", Word: "kube", InputDef: "#KubeInput", Primary: "method"},
 			{Class: "deploy", Word: "kubernetes", InputDef: "", Preresolve: true},
 			{Class: "deploy", Word: "kindcluster", InputDef: "", Preresolve: true},
 		},
-		schemaFS)
+		schemaFS,
+	)
 }
