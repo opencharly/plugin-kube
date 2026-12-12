@@ -3,17 +3,14 @@
 package params
 
 type KubeInput struct {
-	// method — the kube method name (the former core #KubeMethod enum plus the
+	// method — the kube method name (the observation methods plus the
 	// internal k3s-post-provision the host synthesizes; the verb's PRIMARY input
 	// field, so `kube: nodes` desugars to {method: "nodes"}).
 	//
 	// EVERY method OBSERVES (DESIGN.md §23 D-VERB-1: "A verb observes and never
-	// changes state"). The former `apply` and `delete` methods were the exception: they
-	// created, updated and deleted cluster objects, which made a `check:` step a second,
-	// UNCHECKED deployment pathway beside this plugin's own deploy lowering. They are
-	// DELETED (opencharly/plugin-kube#32), and `manifest` — the field that existed only
-	// to carry their YAML — went with them: a state change is a field (§14.4) or a
-	// `run:` step (D-VERB-5), never a probe.
+	// changes state"): there is no `apply` or
+	// `delete` method, and no field carries object YAML. A state change is a field
+	// (§14.4) or a `run:` step (D-VERB-5), never a probe.
 	Method string `yaml:"method,omitempty" json:"method"`
 
 	// name / namespace / label — resource identity + selector.
@@ -24,7 +21,7 @@ type KubeInput struct {
 	Label string `yaml:"label,omitempty" json:"label,omitempty"`
 
 	// cluster — a kind:kubernetes cluster template name; this PLUGIN self-resolves it to a
-	// concrete kube_context (self-loading the project, K-wave W3a A3-phase-2) and
+	// concrete kube_context (loading the project itself) and
 	// leaves the authored key in place, so the input def admits both.
 	Cluster string `yaml:"cluster,omitempty" json:"cluster,omitempty"`
 
@@ -49,14 +46,12 @@ type KubeInput struct {
 
 	JSON bool `yaml:"json,omitempty" json:"json,omitempty"`
 
-	// artifact_key / deploy_name / vm_entity — the k3s-post-provision payload (S3, FINAL/K5 unit
-	// 6; re-split by task #18): artifact_key is now the per-deploy DOMAIN-scoped identity (the
+	// artifact_key / deploy_name / vm_entity — the k3s-post-provision payload: artifact_key is the per-deploy DOMAIN-scoped identity (the
 	// artifact cache dir + kubeconfig context — collision-free per bed, since several beds may
 	// share one kind:vm entity); deploy_name is the real per-deploy identity whose authored node
 	// provides the guest endpoints and whose state carries their realized publications (the same value domain-scopes artifact_key); vm_entity
 	// is the SHARED kind:vm entity name (e.g. several beds' common `from: k3s-vm`), a DIFFERENT
-	// identity space that lets the deploy's authored node resolve through its `from:` ref. See this plugin's own k3s_post.go (deployVMForwards) — the former
-	// charly/k8s_plugin.go core seam is deleted.
+	// identity space that lets the deploy's authored node resolve through its `from:` ref. See this plugin's own k3s_post.go (deployVMForwards).
 	ArtifactKey string `yaml:"artifact_key,omitempty" json:"artifact_key,omitempty"`
 
 	DeployName string `yaml:"deploy_name,omitempty" json:"deploy_name,omitempty"`

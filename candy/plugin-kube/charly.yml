@@ -8,7 +8,7 @@ plugin-kube:
             `deploy:kindcluster` SUBSTRATE (a local Kubernetes-in-Docker cluster
             provisioned by the upstream `kind` tool on the operator's container engine,
             then the same Kustomize workload), AND the k3s post-provision finalization
-            (S3, FINAL/K5 unit 6 — relocated wholesale from charly/k3s_post.go: the
+            (the
             guest-forward kubeconfig rewrite + the ~/.kube/config merge) the
             k3s-server / target:kubernetes deploy seam needs — a standalone Go module
             (go.mod + main.go) that speaks the Kubernetes API (client-go dynamic +
@@ -25,29 +25,26 @@ plugin-kube:
             invokeVerbProvider hands it the full desugared #Op; this plugin
             self-resolves any `cluster:` profile to that template's kubeconfig
             CONTEXT **and** its kubeconfig FILE, both — via
-            loaderkit.ResolveClusterViaExecutor, the mechanism's home in the sdk
-            (the context-only copy this plugin used to keep is deleted, not
-            taught the new field), K-wave W3a A3-phase-2 — no host pre-resolve);
+            loaderkit.ResolveClusterViaExecutor, the mechanism's home in the sdk (no host
+            pre-resolve);
             the FILE is what addresses an externally-managed cluster, whose
             per-cluster kubeconfig the ambient $KUBECONFIG never names, and the
             deploy path carries it too (the venue's `kubeconfig` field, applied
             as `kubectl --kubeconfig` beside `--context`); `target: kubernetes`
             resolves to this
             plugin's deploy:kubernetes provider over the E3b reverse channel — THIS
-            plugin's own preresolve.go (F6, FINAL/K5 unit 6a; dispatched via the
+            plugin's own preresolve.go (dispatched via the
             generalized deploy_preresolve.go:wireDeployPreresolver seam) resolves the
             cluster template + image Capabilities into the egress-validated Kustomize
-            tree, self-loading the project PLUGIN-SIDE (K-wave W3a A3-phase-2 —
-            no HostBuild round trip left in this leg), and this plugin applies it.
+            tree, loading the project PLUGIN-SIDE, and this plugin applies it.
             Provides the full
             11-method OBSERVATION surface
             (nodes/wait-nodes/pods/wait-ready/ingress/ingressclass/storageclass/
-            service/lb-external-ip/addons/raw — no method changes state, D-VERB-1;
-            the former apply/delete methods are removed, opencharly/plugin-kube#32),
+            service/lb-external-ip/addons/raw — no method changes state, D-VERB-1),
             the deploy:kubernetes
             substrate, PLUS the internal k3s-post-provision deploy seam (this
-            plugin's own k3s_post.go: the guest-forward kubeconfig rewrite, now
-            self-loading the project PLUGIN-SIDE too, then the kubeconfig merge into
+            plugin's own k3s_post.go: the guest-forward kubeconfig rewrite,
+            loading the project PLUGIN-SIDE, then the kubeconfig merge into
             ~/.kube/config). The R10 consumers are the check-k3s bed (the `kube:`
             verb, via the k3s-server candy), the check-k8s-deploy bed (the
             deploy:kubernetes substrate), and the check-kindcluster-* beds (the
